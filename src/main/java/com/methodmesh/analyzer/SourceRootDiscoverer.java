@@ -1,0 +1,104 @@
+package com.methodmesh.analyzer;
+
+import java.io.IOException;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Stream;
+import org.springframework.stereotype.Component;
+
+@Component
+public class SourceRootDiscoverer {
+
+    private static final Path STANDARD_JAVA_SOURCE_SUFFIX = Path.of("src", "main", "java");
+
+    private static final Set<String> IGNORED_DIRECTORIES = Set.of(
+            ".git",
+            ".gradle",
+            ".idea",
+            ".mvn",
+            ".vscode",
+            "bin",
+            "build",
+            "dist",
+            "node_modules",
+            "out",
+            "target"
+    );
+
+    public List<Path> discover(Path rawProjectPath) {
+        if (rawProjectPath == null) {
+            throw new IllegalArgumentException("Project path must not be null");
+        }
+
+        Path projectPath = rawProjectPath.toAbsolutePath().normalize();
+        if (!Files.exists(projectPath)) {
+            throw new IllegalArgumentException("Project path does not exist: " + projectPath);
+        }
+        if (!Files.isDirectory(projectPath)) {
+            throw new IllegalArgumentException("Project path is not a directory: " + projectPath);
+        }
+
+        if (projectPath.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)) {
+            return List.of(projectPath);
+        }
+
+        List<Path> discovered = new ArrayList<>();
+        try {
+            Files.walkFileTree(projectPath, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (!dir.equals(projectPath)) {
+                        Path fileName = dir.getFileName();
+                        if (fileName != null && IGNORED_DIRECTORIES.contains(fileName.toString())) {
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
+                    }
+
+                    if (dir.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)) {
+                        discovered.add(dir);
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to scan project directory: " + projectPath, e);
+        }
+
+        if (!discovered.isEmpty()) {
+            discovered.sort(Comparator.comparing(Path::toString));
+            return List.copyOf(discovered);
+        }
+
+        Path srcDir = projectPath.resolve("src");
+        if (Files.isDirectory(srcDir) && containsJavaFiles(srcDir)) {
+            return List.of(srcDir);
+        }
+
+        if (containsJavaFiles(projectPath)) {
+            return List.of(projectPath);
+        }
+
+        return List.of();
+    }
+
+    private boolean containsJavaFiles(Path directory) {
+        try (Stream<Path> stream = Files.walk(directory)) {
+            return stream.anyMatch(path -> Files.isRegularFile(path) && path.toString().endsWith(".java"));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+}
