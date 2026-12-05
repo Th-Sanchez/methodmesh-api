@@ -2,6 +2,8 @@ package com.methodmesh.api.service;
 
 import com.methodmesh.analyzer.JavaProjectIndexer;
 import com.methodmesh.api.dto.ExpandedEdgeDto;
+import com.methodmesh.api.dto.GitDiffResponse;
+import com.methodmesh.api.dto.GitRefsResponse;
 import com.methodmesh.api.dto.MethodDetailResponse;
 import com.methodmesh.api.dto.MethodExpandResponse;
 import com.methodmesh.api.dto.MethodPathsResponse;
@@ -58,16 +60,19 @@ public class ProjectStateService {
     private final JavaProjectIndexer indexer;
     private final StacktraceResolver stacktraceResolver;
     private final ProjectFileWatcherService fileWatcherService;
+    private final GitDiffService gitDiffService;
     private final AtomicReference<LoadedProjectState> currentState = new AtomicReference<>();
 
     public ProjectStateService(
             JavaProjectIndexer indexer,
             StacktraceResolver stacktraceResolver,
-            ProjectFileWatcherService fileWatcherService
+            ProjectFileWatcherService fileWatcherService,
+            GitDiffService gitDiffService
     ) {
         this.indexer = indexer;
         this.stacktraceResolver = stacktraceResolver;
         this.fileWatcherService = fileWatcherService;
+        this.gitDiffService = gitDiffService;
     }
 
     public ProjectLoadResponse loadProject(String rawProjectPath) {
@@ -413,6 +418,20 @@ public class ProjectStateService {
         return stacktraceResolver.resolve(
                 stacktrace,
                 state.index(),
+                method -> buildMethodDetailResponse(method, state)
+        );
+    }
+
+    public GitRefsResponse getGitRefs() {
+        LoadedProjectState state = requireState();
+        return gitDiffService.listRefs(Path.of(state.index().getProjectPath()));
+    }
+
+    public GitDiffResponse getGitDiff(String baseRef) {
+        LoadedProjectState state = requireState();
+        return gitDiffService.computeDiff(
+                state.index(),
+                baseRef,
                 method -> buildMethodDetailResponse(method, state)
         );
     }

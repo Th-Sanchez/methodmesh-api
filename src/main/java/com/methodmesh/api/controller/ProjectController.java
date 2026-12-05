@@ -1,5 +1,7 @@
 package com.methodmesh.api.controller;
 
+import com.methodmesh.api.dto.GitDiffResponse;
+import com.methodmesh.api.dto.GitRefsResponse;
 import com.methodmesh.api.dto.LoadProjectRequest;
 import com.methodmesh.api.dto.MethodSearchResponse;
 import com.methodmesh.api.dto.ProjectLoadResponse;
@@ -60,5 +62,15 @@ public class ProjectController {
     @GetMapping(value = "/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter subscribeEvents() {
         return projectStateService.subscribeEvents();
+    }
+
+    @GetMapping("/git/refs")
+    public GitRefsResponse getGitRefs() {
+        return projectStateService.getGitRefs();
+    }
+
+    @GetMapping("/git/diff")
+    public GitDiffResponse getGitDiff(@RequestParam(name = "base", required = false) String baseRef) {
+        return projectStateService.getGitDiff(baseRef);
     }
 }

@@ -6,23 +6,47 @@ Backend local de análise estática Java para o **MethodMesh** (Java Spatial Cod
 
 - Descoberta automática de todos os `src/main/java` (projetos simples e multi-módulo Maven/Gradle, ignorando `target/`, `build/`, `.git/`, `node_modules/`).
 - Indexação em duas passadas com `JavaParser` (Java 21) e `CombinedTypeSolver`.
-- Detecção de pontos de entrada (`@RestController`/`@Controller` com rotas HTTP combinadas e `main(String[])`).
-- Resolução polimórfica de interfaces e classes abstratas (`DIRECT`, `INTERFACE_SINGLE_IMPL`, `INTERFACE_MULTI_IMPL`, `INTERFACE_NO_IMPL` para Spring Data/Feign).
-- Fallback resiliente para código com **Lombok** (`@Data`, `@Getter`, `@RequiredArgsConstructor`), getters encadeados, `MethodReferenceExpr` e dependências externas ausentes no classpath.
-- Índice reverso de `incomingCallers` por método.
+- Detecção de pontos de entrada categorizados (`HTTP`, `MAIN`, `EVENT`, `SCHEDULED`, `KAFKA`, `RABBIT`).
+- Resolução polimórfica de interfaces/classes abstratas (`DIRECT`, `INTERFACE_SINGLE_IMPL`, `INTERFACE_MULTI_IMPL`, `INTERFACE_NO_IMPL`) e eventos Spring (`publishEvent` → `@EventListener` / `@TransactionalEventListener` / `@ApplicationModuleListener`).
+- Fallback resiliente para **Lombok** (`@Data`, `@Getter`, `@RequiredArgsConstructor`), getters encadeados, `MethodReferenceExpr` e dependências externas ausentes.
+- Extração de badges de efeitos colaterais (`@Transactional`, `@Async`, `@Cache*`, `@PreAuthorize`, `@Retryable`), campos da classe, tipos referenciados e inspeção de tipos (`GET /api/types`).
+- Auto-expansão em BFS (`GET /api/methods/expand`), Path Finder A→B (`GET /api/methods/paths`), resolução de stacktraces Java (`POST /api/project/stacktrace`) e Git Diff espacial (`GET /api/project/git/diff`).
+- File Watcher com `WatchService` + SSE (`GET /api/project/events`) para live reload automático ao salvar `.java`.
+- Modo executável único (`methodmesh-standalone.jar`) servindo o frontend embutido e carregando automaticamente o projeto via CLI (`methodmesh .`).
 
 ## Pré-requisitos
 
 - Java 21+
 - Maven 3.9+
 
-## Executando localmente
+## Executando localmente (modo dev)
 
 ```bash
 mvn spring-boot:run
 ```
 
 A API sobe por padrão em `http://localhost:8080` com CORS habilitado para `http://localhost:5173`.
+
+## Empacotamento Standalone (`methodmesh .`)
+
+Gera um único JAR executável contendo backend + frontend embutido:
+
+```powershell
+# Windows (PowerShell)
+.\scripts\build-standalone.ps1
+
+# Rodar a partir de qualquer projeto Java
+.\scripts\methodmesh.cmd .
+.\scripts\methodmesh.cmd C:\caminho\do\projeto --port 9090
+```
+
+```bash
+# macOS / Linux
+./scripts/build-standalone.sh
+./scripts/methodmesh .
+```
+
+*(Dica: adicione `methodmesh-api/scripts` ao `PATH` para rodar `methodmesh .` diretamente de qualquer repositório Java.)*
 
 ## Endpoints REST
 
@@ -32,8 +56,15 @@ A API sobe por padrão em `http://localhost:8080` com CORS habilitado para `http
 | `POST` | `/api/project/load` | Carrega e indexa um projeto Java (`{ "projectPath": "..." }`) |
 | `GET` | `/api/project/status` | Retorna status e estatísticas do projeto carregado |
 | `POST` | `/api/project/reload` | Reindexa o projeto atual do disco |
+| `GET` | `/api/project/events` | Stream SSE de live reload quando arquivos `.java` mudam |
 | `GET` | `/api/project/methods?q=&onlyEntryPoints=&limit=` | Busca filtrada de métodos e pontos de entrada |
-| `GET` | `/api/methods?id=<methodSignatureId>` | Retorna código-fonte, `outgoingCalls` (linha/coluna exata) e `incomingCallers` |
+| `POST` | `/api/project/stacktrace` | Mapeia uma stacktrace Java em cadeia de execução no projeto |
+| `GET` | `/api/project/git/refs` | Lista branch atual e refs sugeridas para comparação Git |
+| `GET` | `/api/project/git/diff?base=HEAD` | Mapeia métodos adicionados/modificados em relação à ref Git |
+| `GET` | `/api/methods?id=<methodSignatureId>` | Código-fonte, chamadas, `incomingCallers`, campos e tipos referenciados |
+| `GET` | `/api/methods/expand?id=&maxDepth=&maxNodes=` | Expande subgrafo de chamadas em BFS |
+| `GET` | `/api/methods/paths?from=&to=&maxDepth=&maxPaths=` | Encontra caminhos mais curtos entre dois métodos |
+| `GET` | `/api/types?fqn=<typeFqn>` | Definição completa, campos e métodos de um tipo do projeto |
 
 ## Testes
 
