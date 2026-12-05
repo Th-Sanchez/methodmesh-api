@@ -4,6 +4,7 @@ import com.methodmesh.analyzer.JavaProjectIndexer;
 import com.methodmesh.api.dto.ExpandedEdgeDto;
 import com.methodmesh.api.dto.MethodDetailResponse;
 import com.methodmesh.api.dto.MethodExpandResponse;
+import com.methodmesh.api.dto.MethodPathsResponse;
 import com.methodmesh.api.dto.MethodSearchResponse;
 import com.methodmesh.api.dto.MethodSummaryDto;
 import com.methodmesh.api.dto.ProjectLoadResponse;
@@ -48,6 +49,11 @@ public class ProjectStateService {
     private static final int MAX_EXPAND_DEPTH = 8;
     private static final int DEFAULT_EXPAND_MAX_NODES = 30;
     private static final int MAX_EXPAND_NODES = 60;
+    private static final int DEFAULT_PATH_DEPTH = 8;
+    private static final int MAX_PATH_DEPTH = 12;
+    private static final int DEFAULT_MAX_PATHS = 5;
+    private static final int MAX_PATHS_LIMIT = 15;
+    private static final int MAX_PATH_EXPLORED_STATES = 5000;
 
     private final JavaProjectIndexer indexer;
     private final StacktraceResolver stacktraceResolver;
@@ -240,6 +246,166 @@ public class ProjectStateService {
                 .toList();
 
         return new MethodExpandResponse(root.id(), maxDepth, truncated, methodResponses, edges);
+    }
+
+    public MethodPathsResponse findPaths(
+            String fromMethodId,
+            String toMethodId,
+            Integer requestedMaxDepth,
+            Integer requestedMaxPaths
+    ) {
+        if (fromMethodId == null || fromMethodId.isBlank() || toMethodId == null || toMethodId.isBlank()) {
+            throw new IllegalArgumentException("from and to method ids must not be blank");
+        }
+        LoadedProjectState state = requireState();
+        ProjectIndex index = state.index();
+
+        IndexedMethod fromMethod = index.findMethodById(fromMethodId.trim())
+                .orElseThrow(() -> new MethodNotFoundException(fromMethodId));
+        IndexedMethod toMethod = index.findMethodById(toMethodId.trim())
+                .orElseThrow(() -> new MethodNotFoundException(toMethodId));
+
+        int maxDepth = requestedMaxDepth == null
+                ? DEFAULT_PATH_DEPTH
+                : Math.max(1, Math.min(MAX_PATH_DEPTH, requestedMaxDepth));
+        int maxPaths = requestedMaxPaths == null
+                ? DEFAULT_MAX_PATHS
+                : Math.max(1, Math.min(MAX_PATHS_LIMIT, requestedMaxPaths));
+
+        if (fromMethod.id().equals(toMethod.id())) {
+            return new MethodPathsResponse(
+                    fromMethod.id(),
+                    toMethod.id(),
+                    true,
+                    1,
+                    false,
+                    List.of(List.of(fromMethod.id())),
+                    List.of(buildMethodDetailResponse(fromMethod, state)),
+                    List.of()
+            );
+        }
+
+        List<List<String>> foundPaths = new ArrayList<>();
+        Deque<List<String>> queue = new ArrayDeque<>();
+        queue.add(List.of(fromMethod.id()));
+        boolean truncated = false;
+        int exploredStates = 0;
+
+        while (!queue.isEmpty()) {
+            if (foundPaths.size() >= maxPaths || exploredStates >= MAX_PATH_EXPLORED_STATES) {
+                truncated = true;
+                break;
+            }
+            List<String> currentPath = queue.poll();
+            exploredStates++;
+            int depth = currentPath.size() - 1;
+            if (depth >= maxDepth) {
+                continue;
+            }
+
+            String lastId = currentPath.get(currentPath.size() - 1);
+            IndexedMethod lastMethod = index.findMethodById(lastId).orElse(null);
+            if (lastMethod == null) {
+                continue;
+            }
+
+            Set<String> neighbors = new LinkedHashSet<>();
+            for (OutgoingCall call : lastMethod.outgoingCalls()) {
+                if (!call.isProjectCode() || call.resolvedTargets().isEmpty()) {
+                    continue;
+                }
+                for (ResolvedTarget target : call.resolvedTargets()) {
+                    if (index.findMethodById(target.methodId()).isPresent()) {
+                        neighbors.add(target.methodId());
+                    }
+                }
+            }
+
+            for (String neighborId : neighbors) {
+                if (currentPath.contains(neighborId)) {
+                    continue;
+                }
+                List<String> nextPath = new ArrayList<>(currentPath.size() + 1);
+                nextPath.addAll(currentPath);
+                nextPath.add(neighborId);
+
+                if (neighborId.equals(toMethod.id())) {
+                    foundPaths.add(List.copyOf(nextPath));
+                    if (foundPaths.size() >= maxPaths) {
+                        if (!queue.isEmpty()) {
+                            truncated = true;
+                        }
+                        break;
+                    }
+                } else if (depth + 1 < maxDepth) {
+                    queue.add(nextPath);
+                }
+            }
+        }
+
+        if (foundPaths.isEmpty()) {
+            return new MethodPathsResponse(
+                    fromMethod.id(),
+                    toMethod.id(),
+                    false,
+                    0,
+                    truncated,
+                    List.of(),
+                    List.of(),
+                    List.of()
+            );
+        }
+
+        Map<String, IndexedMethod> uniqueMethods = new LinkedHashMap<>();
+        List<ExpandedEdgeDto> edges = new ArrayList<>();
+        Set<String> seenEdges = new LinkedHashSet<>();
+
+        for (List<String> path : foundPaths) {
+            for (String id : path) {
+                index.findMethodById(id).ifPresent(m -> uniqueMethods.putIfAbsent(id, m));
+            }
+            for (int i = 0; i < path.size() - 1; i++) {
+                String sourceId = path.get(i);
+                String targetId = path.get(i + 1);
+                IndexedMethod sourceMethod = index.findMethodById(sourceId).orElse(null);
+                if (sourceMethod == null) {
+                    continue;
+                }
+                for (OutgoingCall call : sourceMethod.outgoingCalls()) {
+                    if (!call.isProjectCode()) {
+                        continue;
+                    }
+                    boolean matches = targetId.equals(call.targetMethodId())
+                            || call.resolvedTargets().stream().anyMatch(t -> targetId.equals(t.methodId()));
+                    if (matches) {
+                        String key = sourceId + "::" + call.relativeLine() + "::" + targetId;
+                        if (seenEdges.add(key)) {
+                            edges.add(new ExpandedEdgeDto(
+                                    sourceId,
+                                    call.relativeLine(),
+                                    targetId,
+                                    call.resolutionKind() == ResolutionKind.EVENT_LISTENER
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        List<MethodDetailResponse> methodResponses = uniqueMethods.values().stream()
+                .map(method -> buildMethodDetailResponse(method, state))
+                .toList();
+
+        return new MethodPathsResponse(
+                fromMethod.id(),
+                toMethod.id(),
+                true,
+                foundPaths.size(),
+                truncated,
+                foundPaths,
+                methodResponses,
+                edges
+        );
     }
 
     public StacktraceResolveResponse resolveStacktrace(String stacktrace) {

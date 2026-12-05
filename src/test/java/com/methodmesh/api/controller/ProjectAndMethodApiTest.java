@@ -221,4 +221,32 @@ class ProjectAndMethodApiTest {
                 .andExpect(jsonPath("$.edges[0].targetMethodId")
                         .value("com.acme.api.service.UserServiceImpl#authenticate(String)"));
     }
+
+    @Test
+    void shouldFindCallPathsBetweenTwoMethods() throws Exception {
+        String loadBody = objectMapper.writeValueAsString(new LoadProjectRequest(springFixture.toString()));
+        mockMvc.perform(post("/api/project/load")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(loadBody))
+                .andExpect(status().isOk());
+
+        // Multi-hop path: AuthController#login -> UserServiceImpl#authenticate -> UserRepository#findByEmail
+        mockMvc.perform(get("/api/methods/paths")
+                        .param("from", "com.acme.api.controller.AuthController#login(LoginRequest)")
+                        .param("to", "com.acme.core.repo.UserRepository#findByEmail(String)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.found").value(true))
+                .andExpect(jsonPath("$.pathCount").value(1))
+                .andExpect(jsonPath("$.paths[0]", hasSize(3)))
+                .andExpect(jsonPath("$.methods", hasSize(3)))
+                .andExpect(jsonPath("$.edges", hasSize(2)));
+
+        // Unreachable reverse direction returns found=false
+        mockMvc.perform(get("/api/methods/paths")
+                        .param("from", "com.acme.core.repo.UserRepository#findByEmail(String)")
+                        .param("to", "com.acme.api.controller.AuthController#login(LoginRequest)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.found").value(false))
+                .andExpect(jsonPath("$.pathCount").value(0));
+    }
 }
