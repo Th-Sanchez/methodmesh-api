@@ -28,6 +28,12 @@ public class GlobalExceptionHandler {
                 .body(ApiErrorResponse.of(404, "METHOD_NOT_FOUND", ex.getMessage()));
     }
 
+    @ExceptionHandler(TypeNotFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleTypeNotFound(TypeNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(ApiErrorResponse.of(404, "TYPE_NOT_FOUND", ex.getMessage()));
+    }
+
     @ExceptionHandler(ProjectNotLoadedException.class)
     public ResponseEntity<ApiErrorResponse> handleProjectNotLoaded(ProjectNotLoadedException ex) {
         return ResponseEntity.status(HttpStatus.CONFLICT)

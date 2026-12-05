@@ -16,6 +16,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
@@ -34,7 +35,7 @@ public class StacktraceResolver {
     public StacktraceResolveResponse resolve(
             String rawStacktrace,
             ProjectIndex index,
-            Map<String, List<IndexedMethod>> incomingCallersByMethodId
+            Function<IndexedMethod, MethodDetailResponse> detailBuilder
     ) {
         if (rawStacktrace == null || rawStacktrace.isBlank()) {
             throw new IllegalArgumentException("stacktrace must not be blank");
@@ -81,8 +82,7 @@ public class StacktraceResolver {
                         && frame.fileLine() <= matchedMethod.endLine()) {
                     relativeLine = frame.fileLine() - matchedMethod.startLine() + 1;
                 }
-                List<IndexedMethod> callers = incomingCallersByMethodId.getOrDefault(matchedMethod.id(), List.of());
-                detail = MethodDetailResponse.from(matchedMethod, callers);
+                detail = detailBuilder.apply(matchedMethod);
             }
 
             matchedTopDown.add(new MatchedFrame(frame, matchedMethod, detail, relativeLine, isOrigin));

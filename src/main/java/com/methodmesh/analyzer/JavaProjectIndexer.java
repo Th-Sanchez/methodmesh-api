@@ -12,11 +12,16 @@ import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.EnumDeclaration;
+import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.body.RecordDeclaration;
 import com.github.javaparser.ast.body.TypeDeclaration;
+import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.expr.AnnotationExpr;
 import com.github.javaparser.ast.expr.ArrayInitializerExpr;
+import com.github.javaparser.ast.expr.BooleanLiteralExpr;
+import com.github.javaparser.ast.expr.ClassExpr;
 import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.MemberValuePair;
 import com.github.javaparser.ast.expr.MethodCallExpr;
@@ -32,6 +37,8 @@ import com.github.javaparser.symbolsolver.JavaSymbolSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
+import com.methodmesh.index.EntryPointKind;
+import com.methodmesh.index.IndexedField;
 import com.methodmesh.index.IndexedMethod;
 import com.methodmesh.index.IndexedType;
 import com.methodmesh.index.OutgoingCall;
@@ -61,6 +68,11 @@ import org.springframework.stereotype.Service;
 public class JavaProjectIndexer {
 
     private static final Set<String> CONTROLLER_ANNOTATIONS = Set.of("RestController", "Controller");
+    private static final Set<String> EVENT_LISTENER_ANNOTATIONS = Set.of(
+            "EventListener",
+            "TransactionalEventListener",
+            "ApplicationModuleListener"
+    );
 
     private static final Map<String, String> MAPPING_HTTP_METHODS = Map.of(
             "GetMapping", "GET",
@@ -146,7 +158,17 @@ public class JavaProjectIndexer {
         // Build FQN-based type hierarchy graph across all modules
         TypeHierarchyIndex typeHierarchy = buildTypeHierarchy(typeContextsByFqn, typesByFqn);
 
-        // Pass 2: Resolve outgoing calls (including polymorphic interfaces, Spring Data, MethodReferenceExpr & Lombok fallback)
+        // Populate resolved class fields (and record components) now that all typesByFqn are known
+        populateTypeFields(typeContextsByFqn, typesByFqn);
+
+        // Build event listener index (event type FQN -> listener methods)
+        Map<String, List<IndexedMethod>> eventListenersByTypeFqn = buildEventListenersIndex(
+                parsedCallables,
+                typesByFqn,
+                methodsById
+        );
+
+        // Pass 2: Resolve outgoing calls (including polymorphic interfaces, Spring Data, events, MethodReferenceExpr & Lombok fallback)
         for (ParsedCallable parsed : parsedCallables) {
             List<OutgoingCall> outgoingCalls = extractOutgoingCalls(
                     parsed,
@@ -155,7 +177,8 @@ public class JavaProjectIndexer {
                     methodsById,
                     methodsByTypeFqn,
                     typeHierarchy,
-                    abstractMethodIds
+                    abstractMethodIds,
+                    eventListenersByTypeFqn
             );
 
             IndexedMethod original = methodsById.get(parsed.methodId());
@@ -332,6 +355,10 @@ public class JavaProjectIndexer {
             }
         }
 
+        SourceCodeExtractor.ExtractedCode typeExtracted = typeDecl.getRange().isPresent()
+                ? SourceCodeExtractor.extract(typeDecl, fileLines)
+                : new SourceCodeExtractor.ExtractedCode(1, 1, 0, "");
+
         IndexedType indexedType = new IndexedType(
                 fqn,
                 simpleName,
@@ -339,9 +366,13 @@ public class JavaProjectIndexer {
                 kind,
                 isAbstract,
                 relativeFilePath,
+                typeExtracted.startLine(),
+                typeExtracted.endLine(),
+                typeExtracted.sourceCode(),
                 typeAnnotations,
                 superClass,
                 interfaces,
+                List.of(),
                 List.copyOf(methodIds)
         );
         typesByFqn.put(fqn, indexedType);
@@ -376,7 +407,9 @@ public class JavaProjectIndexer {
         }
 
         String httpRoute = extractHttpRoute(typeContext.typeDecl(), typeAnnotations, methodDecl);
-        boolean isEntryPoint = httpRoute != null || isMainMethod(methodDecl);
+        EntryPointKind entryPointKind = determineEntryPointKind(httpRoute, methodDecl, methodAnnotations);
+        boolean isEntryPoint = entryPointKind != EntryPointKind.NONE;
+        List<String> effectBadges = extractEffectBadges(typeContext.typeDecl(), methodDecl);
 
         SourceCodeExtractor.ExtractedCode extracted = SourceCodeExtractor.extract(methodDecl, fileLines);
         parsedCallables.add(new ParsedCallable(methodId, typeContext, methodDecl, extracted));
@@ -392,10 +425,12 @@ public class JavaProjectIndexer {
                 returnType,
                 false,
                 isEntryPoint,
+                entryPointKind,
                 httpRoute,
                 typeKind,
                 typeAnnotations,
                 methodAnnotations,
+                effectBadges,
                 relativeFilePath,
                 extracted.startLine(),
                 extracted.endLine(),
@@ -439,10 +474,12 @@ public class JavaProjectIndexer {
                 className,
                 true,
                 false,
+                EntryPointKind.NONE,
                 null,
                 typeKind,
                 typeAnnotations,
                 annotations,
+                List.of(),
                 relativeFilePath,
                 extracted.startLine(),
                 extracted.endLine(),
@@ -458,7 +495,8 @@ public class JavaProjectIndexer {
             Map<String, IndexedMethod> methodsById,
             Map<String, List<IndexedMethod>> methodsByTypeFqn,
             TypeHierarchyIndex typeHierarchy,
-            Set<String> abstractMethodIds
+            Set<String> abstractMethodIds,
+            Map<String, List<IndexedMethod>> eventListenersByTypeFqn
     ) {
         Optional<? extends Node> bodyOpt = getCallableBody(parsed.callable());
         if (bodyOpt.isEmpty()) {
@@ -486,7 +524,8 @@ public class JavaProjectIndexer {
                     methodsById,
                     methodsByTypeFqn,
                     typeHierarchy,
-                    abstractMethodIds
+                    abstractMethodIds,
+                    eventListenersByTypeFqn
             ));
         }
 
@@ -564,10 +603,26 @@ public class JavaProjectIndexer {
             Map<String, IndexedMethod> methodsById,
             Map<String, List<IndexedMethod>> methodsByTypeFqn,
             TypeHierarchyIndex typeHierarchy,
-            Set<String> abstractMethodIds
+            Set<String> abstractMethodIds,
+            Map<String, List<IndexedMethod>> eventListenersByTypeFqn
     ) {
         String methodName = callExpr.getNameAsString();
         String expression = callExpr.toString();
+
+        // Detect Spring ApplicationEventPublisher.publishEvent(event) -> @EventListener / @TransactionalEventListener / @ApplicationModuleListener
+        Optional<RawCall> eventCall = tryResolveEventPublishCall(
+                callExpr,
+                loc,
+                parsed,
+                typeContextsByFqn,
+                typesByFqn,
+                methodsByTypeFqn,
+                typeHierarchy,
+                eventListenersByTypeFqn
+        );
+        if (eventCall.isPresent()) {
+            return eventCall.get();
+        }
 
         try {
             ResolvedMethodDeclaration resolved = callExpr.resolve();
@@ -981,6 +1036,332 @@ public class JavaProjectIndexer {
         return annotations.stream()
                 .map(a -> a.getName().getIdentifier())
                 .toList();
+    }
+
+    private EntryPointKind determineEntryPointKind(
+            String httpRoute,
+            MethodDeclaration methodDecl,
+            List<String> methodAnnotations
+    ) {
+        if (httpRoute != null) {
+            return EntryPointKind.HTTP;
+        }
+        if (isMainMethod(methodDecl)) {
+            return EntryPointKind.MAIN;
+        }
+        if (methodAnnotations.stream().anyMatch(EVENT_LISTENER_ANNOTATIONS::contains)) {
+            return EntryPointKind.EVENT;
+        }
+        if (methodAnnotations.contains("Scheduled")) {
+            return EntryPointKind.SCHEDULED;
+        }
+        if (methodAnnotations.contains("KafkaListener")) {
+            return EntryPointKind.KAFKA;
+        }
+        if (methodAnnotations.contains("RabbitListener")) {
+            return EntryPointKind.RABBIT;
+        }
+        return EntryPointKind.NONE;
+    }
+
+    private List<String> extractEffectBadges(
+            TypeDeclaration<?> declaringType,
+            MethodDeclaration methodDecl
+    ) {
+        LinkedHashSet<String> badges = new LinkedHashSet<>();
+
+        // Check @Transactional on method first, then fall back to class-level @Transactional
+        Optional<AnnotationExpr> txAnn = findAnnotation(methodDecl.getAnnotations(), "Transactional")
+                .or(() -> findAnnotation(declaringType.getAnnotations(), "Transactional"));
+        if (txAnn.isPresent()) {
+            badges.add(isTransactionalReadOnly(txAnn.get()) ? "@Transactional(readOnly)" : "@Transactional");
+        }
+
+        for (AnnotationExpr ann : methodDecl.getAnnotations()) {
+            String name = ann.getName().getIdentifier();
+            switch (name) {
+                case "Async" -> badges.add("@Async");
+                case "Cacheable" -> badges.add("@Cacheable");
+                case "CacheEvict" -> badges.add("@CacheEvict");
+                case "CachePut" -> badges.add("@CachePut");
+                case "PreAuthorize" -> badges.add("@PreAuthorize");
+                case "Secured" -> badges.add("@Secured");
+                case "RolesAllowed" -> badges.add("@RolesAllowed");
+                case "Retryable" -> badges.add("@Retryable");
+                case "Scheduled" -> badges.add("@Scheduled");
+                case "EventListener" -> badges.add("@EventListener");
+                case "TransactionalEventListener" -> badges.add("@TxEventListener");
+                case "ApplicationModuleListener" -> badges.add("@ModuleListener");
+                case "KafkaListener" -> badges.add("@KafkaListener");
+                case "RabbitListener" -> badges.add("@RabbitListener");
+                default -> {
+                    // Ignore other annotations
+                }
+            }
+        }
+
+        // Also inherit class-level @Async if not already present
+        if (findAnnotation(declaringType.getAnnotations(), "Async").isPresent()) {
+            badges.add("@Async");
+        }
+
+        return List.copyOf(badges);
+    }
+
+    private Optional<AnnotationExpr> findAnnotation(List<AnnotationExpr> annotations, String simpleName) {
+        return annotations.stream()
+                .filter(a -> simpleName.equals(a.getName().getIdentifier()))
+                .findFirst();
+    }
+
+    private boolean isTransactionalReadOnly(AnnotationExpr annotation) {
+        if (annotation instanceof NormalAnnotationExpr normal) {
+            for (MemberValuePair pair : normal.getPairs()) {
+                if ("readOnly".equals(pair.getNameAsString())
+                        && pair.getValue() instanceof BooleanLiteralExpr boolExpr) {
+                    return boolExpr.getValue();
+                }
+            }
+        }
+        return false;
+    }
+
+    private void populateTypeFields(
+            Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn,
+            Map<String, IndexedType> typesByFqn
+    ) {
+        for (Map.Entry<String, FallbackCallResolver.TypeContext> entry : typeContextsByFqn.entrySet()) {
+            String fqn = entry.getKey();
+            IndexedType existing = typesByFqn.get(fqn);
+            if (existing == null) {
+                continue;
+            }
+            FallbackCallResolver.TypeContext ctx = entry.getValue();
+            TypeDeclaration<?> typeDecl = ctx.typeDecl();
+            CompilationUnit cu = ctx.compilationUnit();
+            List<IndexedField> fields = new ArrayList<>();
+
+            if (typeDecl instanceof RecordDeclaration recordDecl) {
+                for (Parameter param : recordDecl.getParameters()) {
+                    String rawType = param.getType().asString();
+                    Optional<String> resolvedFqn = resolveFieldProjectType(param.getType(), cu, typesByFqn);
+                    fields.add(new IndexedField(
+                            param.getNameAsString(),
+                            rawType,
+                            resolvedFqn.orElse(null),
+                            List.of("private", "final"),
+                            extractAnnotationNames(param.getAnnotations()),
+                            resolvedFqn.isPresent()
+                    ));
+                }
+            }
+
+            for (var member : typeDecl.getMembers()) {
+                if (member instanceof FieldDeclaration fieldDecl) {
+                    List<String> modifiers = fieldDecl.getModifiers().stream()
+                            .map(m -> m.getKeyword().asString())
+                            .toList();
+                    List<String> annotations = extractAnnotationNames(fieldDecl.getAnnotations());
+
+                    for (VariableDeclarator varDecl : fieldDecl.getVariables()) {
+                        String rawType = varDecl.getType().asString();
+                        Optional<String> resolvedFqn = resolveFieldProjectType(varDecl.getType(), cu, typesByFqn);
+                        fields.add(new IndexedField(
+                                varDecl.getNameAsString(),
+                                rawType,
+                                resolvedFqn.orElse(null),
+                                modifiers,
+                                annotations,
+                                resolvedFqn.isPresent()
+                        ));
+                    }
+                }
+            }
+
+            typesByFqn.put(fqn, existing.withFields(fields));
+        }
+    }
+
+    private Optional<String> resolveFieldProjectType(
+            com.github.javaparser.ast.type.Type typeNode,
+            CompilationUnit cu,
+            Map<String, IndexedType> typesByFqn
+    ) {
+        if (typeNode instanceof ClassOrInterfaceType cit) {
+            Optional<String> direct = TypeNameResolver.resolveProjectTypeFqn(cit, cu, typesByFqn);
+            if (direct.isPresent()) {
+                return direct;
+            }
+            // Check generic type arguments (e.g. List<OrderItem>, Optional<User>)
+            if (cit.getTypeArguments().isPresent()) {
+                for (var arg : cit.getTypeArguments().get()) {
+                    if (arg instanceof ClassOrInterfaceType argCit) {
+                        Optional<String> argResolved = TypeNameResolver.resolveProjectTypeFqn(argCit, cu, typesByFqn);
+                        if (argResolved.isPresent()) {
+                            return argResolved;
+                        }
+                    }
+                }
+            }
+        }
+        return TypeNameResolver.resolveProjectTypeFqn(typeNode.asString(), cu, typesByFqn);
+    }
+
+    private Map<String, List<IndexedMethod>> buildEventListenersIndex(
+            List<ParsedCallable> parsedCallables,
+            Map<String, IndexedType> typesByFqn,
+            Map<String, IndexedMethod> methodsById
+    ) {
+        Map<String, List<IndexedMethod>> listenersByEventType = new LinkedHashMap<>();
+
+        for (ParsedCallable parsed : parsedCallables) {
+            if (!(parsed.callable() instanceof MethodDeclaration methodDecl)) {
+                continue;
+            }
+            IndexedMethod indexed = methodsById.get(parsed.methodId());
+            if (indexed == null) {
+                continue;
+            }
+
+            List<AnnotationExpr> listenerAnnotations = methodDecl.getAnnotations().stream()
+                    .filter(a -> EVENT_LISTENER_ANNOTATIONS.contains(a.getName().getIdentifier()))
+                    .toList();
+            if (listenerAnnotations.isEmpty()) {
+                continue;
+            }
+
+            CompilationUnit cu = parsed.typeContext().compilationUnit();
+            Set<String> eventFqns = new LinkedHashSet<>();
+
+            // 1. Event type from first parameter
+            if (!methodDecl.getParameters().isEmpty()) {
+                Parameter firstParam = methodDecl.getParameter(0);
+                resolveFieldProjectType(firstParam.getType(), cu, typesByFqn).ifPresent(eventFqns::add);
+            }
+
+            // 2. Event types explicitly listed in @EventListener(classes = FooEvent.class) or @EventListener(FooEvent.class)
+            for (AnnotationExpr ann : listenerAnnotations) {
+                extractClassLiterals(ann).forEach(className ->
+                        TypeNameResolver.resolveProjectTypeFqn(className, cu, typesByFqn).ifPresent(eventFqns::add)
+                );
+            }
+
+            for (String eventFqn : eventFqns) {
+                listenersByEventType.computeIfAbsent(eventFqn, k -> new ArrayList<>());
+                List<IndexedMethod> list = listenersByEventType.get(eventFqn);
+                if (list.stream().noneMatch(m -> m.id().equals(indexed.id()))) {
+                    list.add(indexed);
+                }
+            }
+        }
+
+        return listenersByEventType;
+    }
+
+    private List<String> extractClassLiterals(AnnotationExpr annotation) {
+        List<String> result = new ArrayList<>();
+        if (annotation instanceof SingleMemberAnnotationExpr single) {
+            collectClassExprs(single.getMemberValue(), result);
+        } else if (annotation instanceof NormalAnnotationExpr normal) {
+            for (MemberValuePair pair : normal.getPairs()) {
+                String key = pair.getNameAsString();
+                if ("value".equals(key) || "classes".equals(key)) {
+                    collectClassExprs(pair.getValue(), result);
+                }
+            }
+        }
+        return result;
+    }
+
+    private void collectClassExprs(Expression expr, List<String> target) {
+        if (expr instanceof ClassExpr classExpr) {
+            target.add(classExpr.getType().asString());
+        } else if (expr instanceof ArrayInitializerExpr array) {
+            for (Expression val : array.getValues()) {
+                collectClassExprs(val, target);
+            }
+        }
+    }
+
+    private Optional<RawCall> tryResolveEventPublishCall(
+            MethodCallExpr callExpr,
+            SourceCodeExtractor.RelativeLocation loc,
+            ParsedCallable parsed,
+            Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn,
+            Map<String, IndexedType> typesByFqn,
+            Map<String, List<IndexedMethod>> methodsByTypeFqn,
+            TypeHierarchyIndex typeHierarchy,
+            Map<String, List<IndexedMethod>> eventListenersByTypeFqn
+    ) {
+        if (!"publishEvent".equals(callExpr.getNameAsString()) || callExpr.getArguments().size() != 1) {
+            return Optional.empty();
+        }
+        if (eventListenersByTypeFqn.isEmpty()) {
+            return Optional.empty();
+        }
+
+        Expression eventArg = callExpr.getArgument(0);
+        Optional<String> eventTypeFqn = Optional.empty();
+
+        // Try SymbolSolver first on the event argument
+        try {
+            var calculated = eventArg.calculateResolvedType();
+            if (calculated.isReferenceType()) {
+                String qName = calculated.asReferenceType().getQualifiedName();
+                if (typesByFqn.containsKey(qName)) {
+                    eventTypeFqn = Optional.of(qName);
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to AST/heuristic resolver
+        }
+
+        if (eventTypeFqn.isEmpty()) {
+            eventTypeFqn = FallbackCallResolver.resolveExpressionProjectTypeFqn(
+                    eventArg,
+                    parsed.typeContext(),
+                    parsed.callable(),
+                    typeContextsByFqn,
+                    typesByFqn,
+                    methodsByTypeFqn,
+                    typeHierarchy
+            );
+        }
+
+        if (eventTypeFqn.isEmpty()) {
+            return Optional.empty();
+        }
+
+        // Collect all listeners matching the event type or any of its supertypes/interfaces
+        LinkedHashMap<String, IndexedMethod> matchedListeners = new LinkedHashMap<>();
+        Set<String> candidateEventTypes = new LinkedHashSet<>();
+        candidateEventTypes.add(eventTypeFqn.get());
+        candidateEventTypes.addAll(typeHierarchy.getAllAncestors(eventTypeFqn.get()));
+
+        for (String candidateType : candidateEventTypes) {
+            for (IndexedMethod listener : eventListenersByTypeFqn.getOrDefault(candidateType, List.of())) {
+                matchedListeners.putIfAbsent(listener.id(), listener);
+            }
+        }
+
+        if (matchedListeners.isEmpty()) {
+            return Optional.empty();
+        }
+
+        List<ResolvedTarget> targets = matchedListeners.values().stream()
+                .sorted(Comparator.comparing(IndexedMethod::className).thenComparing(IndexedMethod::signature))
+                .map(m -> new ResolvedTarget(m.id(), m.className(), m.packageName()))
+                .toList();
+
+        return Optional.of(new RawCall(
+                loc,
+                callExpr.getNameAsString(),
+                callExpr.toString(),
+                targets.get(0).methodId(),
+                targets,
+                ResolutionKind.EVENT_LISTENER,
+                true
+        ));
     }
 
     private boolean isMainMethod(MethodDeclaration methodDecl) {

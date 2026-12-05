@@ -7,15 +7,22 @@ import com.methodmesh.api.dto.MethodExpandResponse;
 import com.methodmesh.api.dto.MethodSearchResponse;
 import com.methodmesh.api.dto.MethodSummaryDto;
 import com.methodmesh.api.dto.ProjectLoadResponse;
+import com.methodmesh.api.dto.ProjectReloadEventDto;
 import com.methodmesh.api.dto.ProjectStatsDto;
 import com.methodmesh.api.dto.ProjectStatusResponse;
 import com.methodmesh.api.dto.StacktraceResolveResponse;
+import com.methodmesh.api.dto.TypeDetailResponse;
 import com.methodmesh.api.error.MethodNotFoundException;
 import com.methodmesh.api.error.ProjectNotLoadedException;
+import com.methodmesh.api.error.TypeNotFoundException;
+import com.methodmesh.index.IndexedField;
 import com.methodmesh.index.IndexedMethod;
+import com.methodmesh.index.IndexedType;
 import com.methodmesh.index.OutgoingCall;
 import com.methodmesh.index.ProjectIndex;
+import com.methodmesh.index.ResolutionKind;
 import com.methodmesh.index.ResolvedTarget;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -44,11 +51,17 @@ public class ProjectStateService {
 
     private final JavaProjectIndexer indexer;
     private final StacktraceResolver stacktraceResolver;
+    private final ProjectFileWatcherService fileWatcherService;
     private final AtomicReference<LoadedProjectState> currentState = new AtomicReference<>();
 
-    public ProjectStateService(JavaProjectIndexer indexer, StacktraceResolver stacktraceResolver) {
+    public ProjectStateService(
+            JavaProjectIndexer indexer,
+            StacktraceResolver stacktraceResolver,
+            ProjectFileWatcherService fileWatcherService
+    ) {
         this.indexer = indexer;
         this.stacktraceResolver = stacktraceResolver;
+        this.fileWatcherService = fileWatcherService;
     }
 
     public ProjectLoadResponse loadProject(String rawProjectPath) {
@@ -56,9 +69,12 @@ public class ProjectStateService {
             throw new IllegalArgumentException("projectPath must not be blank");
         }
 
-        ProjectIndex index = indexer.indexProject(Path.of(rawProjectPath.trim()));
+        Path projectRoot = Path.of(rawProjectPath.trim()).toAbsolutePath().normalize();
+        ProjectIndex index = indexer.indexProject(projectRoot);
         Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(index);
         currentState.set(new LoadedProjectState(index, incomingCallers));
+
+        fileWatcherService.watch(projectRoot, index.getSourceRoots(), this::handleWatchedFilesChanged);
 
         return toLoadResponse(index);
     }
@@ -66,6 +82,29 @@ public class ProjectStateService {
     public ProjectLoadResponse reloadProject() {
         LoadedProjectState state = requireState();
         return loadProject(state.index().getProjectPath());
+    }
+
+    public SseEmitter subscribeEvents() {
+        return fileWatcherService.subscribe();
+    }
+
+    private void handleWatchedFilesChanged(List<String> changedFiles) {
+        LoadedProjectState existing = currentState.get();
+        if (existing == null) {
+            return;
+        }
+        String projectPath = existing.index().getProjectPath();
+        ProjectIndex updatedIndex = indexer.indexProject(Path.of(projectPath));
+        Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(updatedIndex);
+        currentState.set(new LoadedProjectState(updatedIndex, incomingCallers));
+
+        fileWatcherService.broadcastReload(new ProjectReloadEventDto(
+                updatedIndex.getProjectName(),
+                updatedIndex.getProjectPath(),
+                updatedIndex.getIndexedAt(),
+                toStats(updatedIndex),
+                changedFiles
+        ));
     }
 
     public ProjectStatusResponse getStatus() {
@@ -119,8 +158,18 @@ public class ProjectStateService {
         IndexedMethod method = state.index().findMethodById(methodId)
                 .orElseThrow(() -> new MethodNotFoundException(methodId));
 
-        List<IndexedMethod> callers = state.incomingCallersByMethodId().getOrDefault(methodId, List.of());
-        return MethodDetailResponse.from(method, callers);
+        return buildMethodDetailResponse(method, state);
+    }
+
+    public TypeDetailResponse getTypeDetail(String typeFqn) {
+        if (typeFqn == null || typeFqn.isBlank()) {
+            throw new IllegalArgumentException("Type fqn must not be blank");
+        }
+        LoadedProjectState state = requireState();
+        IndexedType type = state.index().findTypeByFqn(typeFqn.trim())
+                .orElseThrow(() -> new TypeNotFoundException(typeFqn));
+        List<IndexedMethod> methods = state.index().findMethodsByType(type.fqn());
+        return TypeDetailResponse.from(type, methods);
     }
 
     public MethodExpandResponse expandMethod(String methodId, Integer requestedDepth, Integer requestedMaxNodes) {
@@ -179,17 +228,15 @@ public class ProjectStateService {
 
                     String edgeKey = sourceMethod.id() + "::" + call.relativeLine() + "::" + targetId;
                     if (seenEdgeKeys.add(edgeKey)) {
-                        edges.add(new ExpandedEdgeDto(sourceMethod.id(), call.relativeLine(), targetId));
+                        boolean isAsyncEvent = call.resolutionKind() == ResolutionKind.EVENT_LISTENER;
+                        edges.add(new ExpandedEdgeDto(sourceMethod.id(), call.relativeLine(), targetId, isAsyncEvent));
                     }
                 }
             }
         }
 
         List<MethodDetailResponse> methodResponses = visited.values().stream()
-                .map(method -> MethodDetailResponse.from(
-                        method,
-                        state.incomingCallersByMethodId().getOrDefault(method.id(), List.of())
-                ))
+                .map(method -> buildMethodDetailResponse(method, state))
                 .toList();
 
         return new MethodExpandResponse(root.id(), maxDepth, truncated, methodResponses, edges);
@@ -197,11 +244,105 @@ public class ProjectStateService {
 
     public StacktraceResolveResponse resolveStacktrace(String stacktrace) {
         LoadedProjectState state = requireState();
-        return stacktraceResolver.resolve(stacktrace, state.index(), state.incomingCallersByMethodId());
+        return stacktraceResolver.resolve(
+                stacktrace,
+                state.index(),
+                method -> buildMethodDetailResponse(method, state)
+        );
     }
 
     public void clear() {
+        fileWatcherService.stopWatching();
         currentState.set(null);
+    }
+
+    private MethodDetailResponse buildMethodDetailResponse(IndexedMethod method, LoadedProjectState state) {
+        ProjectIndex index = state.index();
+        List<IndexedMethod> callers = state.incomingCallersByMethodId().getOrDefault(method.id(), List.of());
+        IndexedType declaringType = index.findTypeByFqn(method.declaringTypeFqn()).orElse(null);
+        List<IndexedField> classFields = declaringType != null ? declaringType.fields() : List.of();
+        List<IndexedType> referencedTypes = collectReferencedProjectTypes(method, declaringType, index);
+        return MethodDetailResponse.from(method, callers, classFields, referencedTypes);
+    }
+
+    private List<IndexedType> collectReferencedProjectTypes(
+            IndexedMethod method,
+            IndexedType declaringType,
+            ProjectIndex index
+    ) {
+        Map<String, IndexedType> byFqn = new LinkedHashMap<>();
+
+        // 1. Project types from method parameters and return type (match by simple name or FQN)
+        List<String> rawTypeNames = new ArrayList<>(method.parameterTypes());
+        if (method.returnType() != null) {
+            rawTypeNames.add(method.returnType());
+        }
+        for (String rawType : rawTypeNames) {
+            findProjectTypeBySimpleOrFqn(rawType, method.packageName(), index)
+                    .ifPresent(t -> byFqn.putIfAbsent(t.fqn(), t));
+        }
+
+        // 2. Project types from declaring class fields
+        if (declaringType != null) {
+            for (IndexedField field : declaringType.fields()) {
+                if (field.isProjectType() && field.typeFqn() != null) {
+                    index.findTypeByFqn(field.typeFqn())
+                            .ifPresent(t -> byFqn.putIfAbsent(t.fqn(), t));
+                }
+            }
+        }
+
+        byFqn.remove(method.declaringTypeFqn());
+
+        return byFqn.values().stream()
+                .sorted(Comparator.comparing(IndexedType::simpleName).thenComparing(IndexedType::fqn))
+                .toList();
+    }
+
+    private Optional<IndexedType> findProjectTypeBySimpleOrFqn(
+            String rawType,
+            String preferredPackage,
+            ProjectIndex index
+    ) {
+        if (rawType == null || rawType.isBlank()) {
+            return Optional.empty();
+        }
+        // Also inspect inside generics like ResponseEntity<TokenResponse> or List<User>
+        List<String> tokens = new ArrayList<>();
+        String cleaned = rawType.replace("[]", "").replace("...", "").trim();
+        tokens.add(cleaned);
+        int lt = cleaned.indexOf('<');
+        int gt = cleaned.lastIndexOf('>');
+        if (lt >= 0 && gt > lt) {
+            tokens.add(cleaned.substring(0, lt).trim());
+            for (String arg : cleaned.substring(lt + 1, gt).split(",")) {
+                tokens.add(arg.replace("[]", "").trim());
+            }
+        }
+
+        for (String token : tokens) {
+            if (token.isEmpty()) {
+                continue;
+            }
+            IndexedType direct = index.getTypesByFqn().get(token);
+            if (direct != null) {
+                return Optional.of(direct);
+            }
+            if (preferredPackage != null && !preferredPackage.isEmpty()) {
+                IndexedType samePkg = index.getTypesByFqn().get(preferredPackage + "." + token);
+                if (samePkg != null) {
+                    return Optional.of(samePkg);
+                }
+            }
+            List<IndexedType> bySimple = index.getTypesByFqn().values().stream()
+                    .filter(t -> t.simpleName().equals(token))
+                    .toList();
+            if (bySimple.size() == 1) {
+                return Optional.of(bySimple.get(0));
+            }
+        }
+
+        return Optional.empty();
     }
 
     private LoadedProjectState requireState() {

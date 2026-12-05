@@ -1,7 +1,7 @@
 package com.methodmesh.analyzer;
 
 import com.github.javaparser.Range;
-import com.github.javaparser.ast.body.CallableDeclaration;
+import com.github.javaparser.ast.body.BodyDeclaration;
 import com.github.javaparser.ast.expr.AnnotationExpr;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,12 +26,12 @@ public final class SourceCodeExtractor {
     ) {
     }
 
-    public static ExtractedCode extract(CallableDeclaration<?> callable, List<String> fileLines) {
-        Range range = callable.getRange()
-                .orElseThrow(() -> new IllegalStateException("Callable has no source range: " + callable.getNameAsString()));
+    public static ExtractedCode extract(BodyDeclaration<?> declaration, List<String> fileLines) {
+        Range range = declaration.getRange()
+                .orElseThrow(() -> new IllegalStateException("Declaration has no source range"));
 
         int startLine = range.begin.line;
-        for (AnnotationExpr annotation : callable.getAnnotations()) {
+        for (AnnotationExpr annotation : declaration.getAnnotations()) {
             if (annotation.getRange().isPresent()) {
                 startLine = Math.min(startLine, annotation.getRange().get().begin.line);
             }

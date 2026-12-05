@@ -126,6 +126,27 @@ public final class FallbackCallResolver {
         );
     }
 
+    public static Optional<String> resolveExpressionProjectTypeFqn(
+            Expression expr,
+            TypeContext enclosingType,
+            CallableDeclaration<?> enclosingCallable,
+            Map<String, TypeContext> typeContextsByFqn,
+            Map<String, IndexedType> typesByFqn,
+            Map<String, List<IndexedMethod>> methodsByTypeFqn,
+            TypeHierarchyIndex hierarchy
+    ) {
+        return resolveExpressionTypeFqn(
+                expr,
+                enclosingType,
+                enclosingCallable,
+                typeContextsByFqn,
+                typesByFqn,
+                methodsByTypeFqn,
+                hierarchy,
+                0
+        );
+    }
+
     private static Optional<String> resolveExpressionTypeFqn(
             Expression expr,
             TypeContext enclosingType,
