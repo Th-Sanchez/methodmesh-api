@@ -24,6 +24,14 @@ public class MethodController {
         return projectStateService.getMethodDetail(methodId);
     }
 
+    @GetMapping("/locate")
+    public MethodDetailResponse locateMethod(
+            @RequestParam("filePath") String filePath,
+            @RequestParam("line") int line
+    ) {
+        return projectStateService.locateMethod(filePath, line);
+    }
+
     @GetMapping("/expand")
     public MethodExpandResponse expandMethod(
             @RequestParam("id") String methodId,

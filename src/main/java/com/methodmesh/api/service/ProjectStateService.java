@@ -172,6 +172,38 @@ public class ProjectStateService {
         return buildMethodDetailResponse(method, state);
     }
 
+    public MethodDetailResponse locateMethod(String rawFilePath, int line) {
+        if (rawFilePath == null || rawFilePath.isBlank()) {
+            throw new IllegalArgumentException("filePath must not be blank");
+        }
+        LoadedProjectState state = requireState();
+        ProjectIndex index = state.index();
+        String normalizedPath = rawFilePath.trim().replace('\\', '/').replaceAll("^/+", "");
+
+        List<IndexedMethod> fileMatches = index.getMethodsById().values().stream()
+                .filter(m -> m.filePath().equalsIgnoreCase(normalizedPath)
+                        || m.filePath().endsWith("/" + normalizedPath))
+                .toList();
+
+        if (fileMatches.isEmpty()) {
+            throw new MethodNotFoundException(normalizedPath + ":" + line);
+        }
+
+        // 1. Prefer innermost method whose [startLine, endLine] encloses the requested line
+        IndexedMethod matched = fileMatches.stream()
+                .filter(m -> line >= m.startLine() && line <= m.endLine())
+                .min(Comparator.comparingInt(m -> m.endLine() - m.startLine()))
+                // 2. Fall back to closest method in the same file
+                .orElseGet(() -> fileMatches.stream()
+                        .min(Comparator.comparingInt(m -> Math.min(
+                                Math.abs(m.startLine() - line),
+                                Math.abs(m.endLine() - line)
+                        )))
+                        .orElseThrow(() -> new MethodNotFoundException(normalizedPath + ":" + line)));
+
+        return buildMethodDetailResponse(matched, state);
+    }
+
     public TypeDetailResponse getTypeDetail(String typeFqn) {
         if (typeFqn == null || typeFqn.isBlank()) {
             throw new IllegalArgumentException("Type fqn must not be blank");

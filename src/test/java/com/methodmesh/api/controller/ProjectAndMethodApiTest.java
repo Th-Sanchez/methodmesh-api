@@ -249,4 +249,20 @@ class ProjectAndMethodApiTest {
                 .andExpect(jsonPath("$.found").value(false))
                 .andExpect(jsonPath("$.pathCount").value(0));
     }
+
+    @Test
+    void shouldLocateMethodByFilePathAndLine() throws Exception {
+        String loadBody = objectMapper.writeValueAsString(new LoadProjectRequest(springFixture.toString()));
+        mockMvc.perform(post("/api/project/load")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(loadBody))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/methods/locate")
+                        .param("filePath", "module-api/src/main/java/com/acme/api/controller/AuthController.java")
+                        .param("line", "22"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id")
+                        .value("com.acme.api.controller.AuthController#login(LoginRequest)"));
+    }
 }
