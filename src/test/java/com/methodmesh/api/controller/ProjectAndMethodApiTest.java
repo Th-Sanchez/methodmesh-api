@@ -10,6 +10,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.methodmesh.api.dto.LoadProjectRequest;
+import com.methodmesh.api.dto.StacktraceRequest;
 import com.methodmesh.api.service.ProjectStateService;
 import java.nio.file.Path;
 import org.junit.jupiter.api.BeforeEach;
@@ -149,5 +150,75 @@ class ProjectAndMethodApiTest {
         mockMvc.perform(post("/api/project/reload"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.projectName").value("spring-project"));
+    }
+
+    @Test
+    void shouldExpandMethodSubgraphByDepth() throws Exception {
+        String loadBody = objectMapper.writeValueAsString(new LoadProjectRequest(springFixture.toString()));
+        mockMvc.perform(post("/api/project/load")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(loadBody))
+                .andExpect(status().isOk());
+
+        // Depth 1 from AuthController#login -> includes AuthController#login + UserServiceImpl#authenticate
+        mockMvc.perform(get("/api/methods/expand")
+                        .param("id", "com.acme.api.controller.AuthController#login(LoginRequest)")
+                        .param("maxDepth", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rootMethodId")
+                        .value("com.acme.api.controller.AuthController#login(LoginRequest)"))
+                .andExpect(jsonPath("$.maxDepth").value(1))
+                .andExpect(jsonPath("$.methods[*].id",
+                        hasItem("com.acme.api.service.UserServiceImpl#authenticate(String)")))
+                .andExpect(jsonPath("$.edges[0].sourceMethodId")
+                        .value("com.acme.api.controller.AuthController#login(LoginRequest)"))
+                .andExpect(jsonPath("$.edges[0].targetMethodId")
+                        .value("com.acme.api.service.UserServiceImpl#authenticate(String)"));
+
+        // Depth 2 expands further into UserRepository#findByEmail and NotificationSender impls
+        mockMvc.perform(get("/api/methods/expand")
+                        .param("id", "com.acme.api.controller.AuthController#login(LoginRequest)")
+                        .param("maxDepth", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.methods[*].id",
+                        hasItem("com.acme.core.repo.UserRepository#findByEmail(String)")))
+                .andExpect(jsonPath("$.methods[*].id",
+                        hasItem("com.acme.core.service.EmailNotificationSender#send(String, String)")));
+    }
+
+    @Test
+    void shouldResolveJavaStacktraceIntoExecutionChain() throws Exception {
+        String loadBody = objectMapper.writeValueAsString(new LoadProjectRequest(springFixture.toString()));
+        mockMvc.perform(post("/api/project/load")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(loadBody))
+                .andExpect(status().isOk());
+
+        String sampleTrace = """
+                org.springframework.web.util.NestedServletException: Request processing failed
+                \tat com.acme.api.controller.AuthController.login(AuthController.java:22)
+                \tat java.base/jdk.internal.reflect.NativeMethodAccessorImpl.invoke0(Native Method)
+                Caused by: java.util.NoSuchElementException: No value present
+                \tat java.base/java.util.Optional.orElseThrow(Optional.java:377)
+                \tat com.acme.api.service.UserServiceImpl$$SpringCGLIB$$0.authenticate(UserServiceImpl.java:22)
+                \t... 12 more
+                """;
+
+        String body = objectMapper.writeValueAsString(new StacktraceRequest(sampleTrace));
+
+        mockMvc.perform(post("/api/project/stacktrace")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.exceptionHeader").value("java.util.NoSuchElementException: No value present"))
+                .andExpect(jsonPath("$.matchedCount").value(2))
+                .andExpect(jsonPath("$.frames[?(@.matched==true)].method.id",
+                        hasItem("com.acme.api.controller.AuthController#login(LoginRequest)")))
+                .andExpect(jsonPath("$.frames[?(@.isOriginFrame==true)].method.id",
+                        hasItem("com.acme.api.service.UserServiceImpl#authenticate(String)")))
+                .andExpect(jsonPath("$.edges[0].sourceMethodId")
+                        .value("com.acme.api.controller.AuthController#login(LoginRequest)"))
+                .andExpect(jsonPath("$.edges[0].targetMethodId")
+                        .value("com.acme.api.service.UserServiceImpl#authenticate(String)"));
     }
 }

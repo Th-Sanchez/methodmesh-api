@@ -1,6 +1,7 @@
 package com.methodmesh.api.controller;
 
 import com.methodmesh.api.dto.MethodDetailResponse;
+import com.methodmesh.api.dto.MethodExpandResponse;
 import com.methodmesh.api.service.ProjectStateService;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -20,5 +21,14 @@ public class MethodController {
     @GetMapping
     public MethodDetailResponse getMethod(@RequestParam("id") String methodId) {
         return projectStateService.getMethodDetail(methodId);
+    }
+
+    @GetMapping("/expand")
+    public MethodExpandResponse expandMethod(
+            @RequestParam("id") String methodId,
+            @RequestParam(name = "maxDepth", required = false) Integer maxDepth,
+            @RequestParam(name = "maxNodes", required = false) Integer maxNodes
+    ) {
+        return projectStateService.expandMethod(methodId, maxDepth, maxNodes);
     }
 }

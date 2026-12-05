@@ -4,6 +4,8 @@ import com.methodmesh.api.dto.LoadProjectRequest;
 import com.methodmesh.api.dto.MethodSearchResponse;
 import com.methodmesh.api.dto.ProjectLoadResponse;
 import com.methodmesh.api.dto.ProjectStatusResponse;
+import com.methodmesh.api.dto.StacktraceRequest;
+import com.methodmesh.api.dto.StacktraceResolveResponse;
 import com.methodmesh.api.service.ProjectStateService;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -45,5 +47,11 @@ public class ProjectController {
             @RequestParam(name = "limit", required = false) Integer limit
     ) {
         return projectStateService.searchMethods(query, onlyEntryPoints, limit);
+    }
+
+    @PostMapping("/stacktrace")
+    public StacktraceResolveResponse resolveStacktrace(@RequestBody StacktraceRequest request) {
+        String stacktrace = request != null ? request.stacktrace() : null;
+        return projectStateService.resolveStacktrace(stacktrace);
     }
 }
