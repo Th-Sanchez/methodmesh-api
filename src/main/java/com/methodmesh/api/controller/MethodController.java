@@ -4,6 +4,7 @@ import com.methodmesh.api.dto.DataFlowRequest;
 import com.methodmesh.api.dto.DataFlowResponse;
 import com.methodmesh.api.dto.MethodDetailResponse;
 import com.methodmesh.api.dto.MethodExpandResponse;
+import com.methodmesh.api.dto.MethodImpactResponse;
 import com.methodmesh.api.dto.MethodPathsResponse;
 import com.methodmesh.api.service.ProjectStateService;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -53,6 +54,15 @@ public class MethodController {
             @RequestParam(name = "maxPaths", required = false) Integer maxPaths
     ) {
         return projectStateService.findPaths(fromMethodId, toMethodId, maxDepth, maxPaths);
+    }
+
+    @GetMapping("/impact")
+    public MethodImpactResponse analyzeImpact(
+            @RequestParam("id") String methodId,
+            @RequestParam(name = "maxDepth", required = false) Integer maxDepth,
+            @RequestParam(name = "maxNodes", required = false) Integer maxNodes
+    ) {
+        return projectStateService.analyzeImpact(methodId, maxDepth, maxNodes);
     }
 
     @PostMapping("/dataflow")

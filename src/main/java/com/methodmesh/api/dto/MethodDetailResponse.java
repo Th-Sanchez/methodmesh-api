@@ -30,13 +30,24 @@ public record MethodDetailResponse(
         List<OutgoingCallDto> outgoingCalls,
         List<MethodSummaryDto> incomingCallers,
         List<ClassFieldDto> classFields,
-        List<TypeSummaryDto> referencedTypes
+        List<TypeSummaryDto> referencedTypes,
+        List<MethodDiagnosticDto> diagnostics
 ) {
     public static MethodDetailResponse from(
             IndexedMethod method,
             List<IndexedMethod> incomingCallers,
             List<IndexedField> classFields,
             List<IndexedType> referencedTypes
+    ) {
+        return from(method, incomingCallers, classFields, referencedTypes, List.of());
+    }
+
+    public static MethodDetailResponse from(
+            IndexedMethod method,
+            List<IndexedMethod> incomingCallers,
+            List<IndexedField> classFields,
+            List<IndexedType> referencedTypes,
+            List<MethodDiagnosticDto> diagnostics
     ) {
         return new MethodDetailResponse(
                 method.id(),
@@ -61,7 +72,8 @@ public record MethodDetailResponse(
                 method.outgoingCalls().stream().map(OutgoingCallDto::from).toList(),
                 incomingCallers.stream().map(MethodSummaryDto::from).toList(),
                 classFields.stream().map(ClassFieldDto::from).toList(),
-                referencedTypes.stream().map(TypeSummaryDto::from).toList()
+                referencedTypes.stream().map(TypeSummaryDto::from).toList(),
+                diagnostics != null ? List.copyOf(diagnostics) : List.of()
         );
     }
 }

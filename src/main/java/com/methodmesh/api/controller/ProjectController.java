@@ -4,6 +4,7 @@ import com.methodmesh.api.dto.GitDiffResponse;
 import com.methodmesh.api.dto.GitRefsResponse;
 import com.methodmesh.api.dto.LoadProjectRequest;
 import com.methodmesh.api.dto.MethodSearchResponse;
+import com.methodmesh.api.dto.ProjectDiagnosticsResponse;
 import com.methodmesh.api.dto.ProjectLoadResponse;
 import com.methodmesh.api.dto.ProjectStatusResponse;
 import com.methodmesh.api.dto.RepoFlowDetailDto;
@@ -83,6 +84,11 @@ public class ProjectController {
     @GetMapping("/git/diff")
     public GitDiffResponse getGitDiff(@RequestParam(name = "base", required = false) String baseRef) {
         return projectStateService.getGitDiff(baseRef);
+    }
+
+    @GetMapping("/diagnostics")
+    public ProjectDiagnosticsResponse getDiagnostics() {
+        return projectStateService.getProjectDiagnostics();
     }
 
     @GetMapping("/flows")

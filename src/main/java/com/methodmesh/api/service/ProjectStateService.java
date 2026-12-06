@@ -8,10 +8,13 @@ import com.methodmesh.api.dto.ExpandedEdgeDto;
 import com.methodmesh.api.dto.GitDiffResponse;
 import com.methodmesh.api.dto.GitRefsResponse;
 import com.methodmesh.api.dto.MethodDetailResponse;
+import com.methodmesh.api.dto.MethodDiagnosticDto;
 import com.methodmesh.api.dto.MethodExpandResponse;
+import com.methodmesh.api.dto.MethodImpactResponse;
 import com.methodmesh.api.dto.MethodPathsResponse;
 import com.methodmesh.api.dto.MethodSearchResponse;
 import com.methodmesh.api.dto.MethodSummaryDto;
+import com.methodmesh.api.dto.ProjectDiagnosticsResponse;
 import com.methodmesh.api.dto.ProjectLoadResponse;
 import com.methodmesh.api.dto.ProjectReloadEventDto;
 import com.methodmesh.api.dto.ProjectStatsDto;
@@ -69,6 +72,7 @@ public class ProjectStateService {
     private final ProjectFlowsService projectFlowsService;
     private final DataFlowService dataFlowService;
     private final AiAssistantService aiAssistantService;
+    private final ArchitectureDiagnosticsService diagnosticsService;
     private final Object indexUpdateLock = new Object();
     private final AtomicReference<LoadedProjectState> currentState = new AtomicReference<>();
 
@@ -79,7 +83,8 @@ public class ProjectStateService {
             GitDiffService gitDiffService,
             ProjectFlowsService projectFlowsService,
             DataFlowService dataFlowService,
-            AiAssistantService aiAssistantService
+            AiAssistantService aiAssistantService,
+            ArchitectureDiagnosticsService diagnosticsService
     ) {
         this.indexer = indexer;
         this.stacktraceResolver = stacktraceResolver;
@@ -88,6 +93,7 @@ public class ProjectStateService {
         this.projectFlowsService = projectFlowsService;
         this.dataFlowService = dataFlowService;
         this.aiAssistantService = aiAssistantService;
+        this.diagnosticsService = diagnosticsService;
     }
 
     public ProjectLoadResponse loadProject(String rawProjectPath) {
@@ -106,7 +112,8 @@ public class ProjectStateService {
             session = indexer.indexProjectSession(projectRoot, includeTests);
             index = session.index();
             Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(index);
-            currentState.set(new LoadedProjectState(session, index, incomingCallers));
+            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics = diagnosticsService.analyze(index);
+            currentState.set(new LoadedProjectState(session, index, incomingCallers, diagnostics));
         }
 
         fileWatcherService.watch(projectRoot, index.getSourceRoots(), this::handleWatchedFilesChanged);
@@ -148,7 +155,8 @@ public class ProjectStateService {
             reindexedFileCount = updateResult.reindexedFileCount();
 
             Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(updatedIndex);
-            currentState.set(new LoadedProjectState(updatedSession, updatedIndex, incomingCallers));
+            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics = diagnosticsService.analyze(updatedIndex);
+            currentState.set(new LoadedProjectState(updatedSession, updatedIndex, incomingCallers, diagnostics));
         }
 
         fileWatcherService.broadcastReload(new ProjectReloadEventDto(
@@ -207,6 +215,104 @@ public class ProjectStateService {
     public AiAnalyzeResponse analyzeWithAi(AiAnalyzeRequest request) {
         LoadedProjectState state = requireState();
         return aiAssistantService.analyze(state.index(), state.incomingCallersByMethodId(), request);
+    }
+
+    public ProjectDiagnosticsResponse getProjectDiagnostics() {
+        return requireState().diagnostics().projectSummary();
+    }
+
+    public MethodImpactResponse analyzeImpact(
+            String targetMethodId,
+            Integer requestedMaxDepth,
+            Integer requestedMaxNodes
+    ) {
+        if (targetMethodId == null || targetMethodId.isBlank()) {
+            throw new IllegalArgumentException("id query parameter must not be blank");
+        }
+        LoadedProjectState state = requireState();
+        ProjectIndex index = state.index();
+        IndexedMethod targetMethod = index.findMethodById(targetMethodId)
+                .orElseThrow(() -> new MethodNotFoundException(targetMethodId));
+
+        int maxDepth = requestedMaxDepth == null
+                ? 6
+                : Math.max(1, Math.min(10, requestedMaxDepth));
+        int maxNodes = requestedMaxNodes == null
+                ? 40
+                : Math.max(1, Math.min(80, requestedMaxNodes));
+
+        Map<String, IndexedMethod> visitedMethods = new LinkedHashMap<>();
+        Map<String, ExpandedEdgeDto> edgeMap = new LinkedHashMap<>();
+        Deque<DepthNode> queue = new ArrayDeque<>();
+        boolean truncated = false;
+
+        visitedMethods.put(targetMethod.id(), targetMethod);
+        queue.add(new DepthNode(targetMethod, 0));
+
+        while (!queue.isEmpty()) {
+            DepthNode current = queue.poll();
+            if (current.depth() >= maxDepth) {
+                continue;
+            }
+
+            List<IndexedMethod> callers = state.incomingCallersByMethodId()
+                    .getOrDefault(current.method().id(), List.of());
+
+            for (IndexedMethod caller : callers) {
+                boolean alreadyVisited = visitedMethods.containsKey(caller.id());
+                if (!alreadyVisited) {
+                    if (visitedMethods.size() >= maxNodes) {
+                        truncated = true;
+                        continue;
+                    }
+                    visitedMethods.put(caller.id(), caller);
+                    queue.add(new DepthNode(caller, current.depth() + 1));
+                }
+
+                // Orient edges in execution order: caller -> current.method()
+                boolean matchedCall = false;
+                for (OutgoingCall call : caller.outgoingCalls()) {
+                    if (!call.isProjectCode()) {
+                        continue;
+                    }
+                    boolean pointsToCurrent = current.method().id().equals(call.targetMethodId())
+                            || call.resolvedTargets().stream().anyMatch(rt -> rt.methodId().equals(current.method().id()));
+                    if (pointsToCurrent) {
+                        boolean isAsyncEvent = call.resolutionKind() == ResolutionKind.EVENT_LISTENER;
+                        String edgeKey = caller.id() + "::" + call.relativeLine() + "::" + current.method().id();
+                        edgeMap.putIfAbsent(
+                                edgeKey,
+                                new ExpandedEdgeDto(caller.id(), call.relativeLine(), current.method().id(), isAsyncEvent)
+                        );
+                        matchedCall = true;
+                    }
+                }
+                if (!matchedCall) {
+                    String edgeKey = caller.id() + "::1::" + current.method().id();
+                    edgeMap.putIfAbsent(edgeKey, new ExpandedEdgeDto(caller.id(), 1, current.method().id(), false));
+                }
+            }
+        }
+
+        List<MethodSummaryDto> impactedEntryPoints = visitedMethods.values().stream()
+                .filter(IndexedMethod::isEntryPoint)
+                .sorted(Comparator.comparing(IndexedMethod::className).thenComparing(IndexedMethod::signature))
+                .map(MethodSummaryDto::from)
+                .toList();
+
+        List<MethodDetailResponse> methodDetails = visitedMethods.values().stream()
+                .map(m -> buildMethodDetailResponse(m, state))
+                .toList();
+
+        return new MethodImpactResponse(
+                targetMethodId,
+                maxDepth,
+                truncated,
+                Math.max(0, visitedMethods.size() - 1),
+                impactedEntryPoints,
+                methodDetails,
+                List.copyOf(edgeMap.values())
+        );
     }
 
     public MethodSearchResponse searchMethods(String query, boolean onlyEntryPoints, Integer requestedLimit) {
@@ -554,7 +660,9 @@ public class ProjectStateService {
         IndexedType declaringType = index.findTypeByFqn(method.declaringTypeFqn()).orElse(null);
         List<IndexedField> classFields = declaringType != null ? declaringType.fields() : List.of();
         List<IndexedType> referencedTypes = collectReferencedProjectTypes(method, declaringType, index);
-        return MethodDetailResponse.from(method, callers, classFields, referencedTypes);
+        List<MethodDiagnosticDto> methodDiags = state.diagnostics().diagnosticsByMethodId()
+                .getOrDefault(method.id(), List.of());
+        return MethodDetailResponse.from(method, callers, classFields, referencedTypes, methodDiags);
     }
 
     private List<IndexedType> collectReferencedProjectTypes(
@@ -744,7 +852,8 @@ public class ProjectStateService {
     private record LoadedProjectState(
             JavaProjectIndexer.IndexedProjectSession session,
             ProjectIndex index,
-            Map<String, List<IndexedMethod>> incomingCallersByMethodId
+            Map<String, List<IndexedMethod>> incomingCallersByMethodId,
+            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics
     ) {
     }
 }
