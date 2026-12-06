@@ -1,5 +1,6 @@
 package com.methodmesh.api.service;
 
+import com.methodmesh.api.dto.DeletedDiffHunkDto;
 import com.methodmesh.api.dto.ExpandedEdgeDto;
 import com.methodmesh.api.dto.GitDiffResponse;
 import com.methodmesh.api.dto.GitRefsResponse;
@@ -118,15 +119,15 @@ public class GitDiffService {
             }
         }
 
-        CommandResult diffRes = runGit(projectPath, "diff", "--unified=0", "--no-color", effectiveBase, "--", "*.java");
+        CommandResult diffRes = runGit(projectPath, "diff", "--unified=0", "--no-color", effectiveBase, "--", "*.java", "*.kt");
         if (diffRes.exitCode() != 0) {
             throw new IllegalArgumentException("Failed to run git diff against " + baseRef + ": " + diffRes.output());
         }
 
         Map<String, FileChange> changesByProjectRelPath = parseUnifiedDiff(diffRes.lines(), gitRoot, projectPath);
 
-        // Also include untracked new .java files
-        CommandResult untrackedRes = runGit(projectPath, "ls-files", "--others", "--exclude-standard", "--", "*.java");
+        // Also include untracked new .java / .kt files
+        CommandResult untrackedRes = runGit(projectPath, "ls-files", "--others", "--exclude-standard", "--", "*.java", "*.kt");
         if (untrackedRes.exitCode() == 0) {
             for (String line : untrackedRes.lines()) {
                 String trimmed = line.trim();
@@ -227,11 +228,13 @@ public class GitDiffService {
                     totalMethodLines,
                     0,
                     allRelative,
+                    List.of(),
                     detailBuilder.apply(method)
             );
         }
 
         TreeSet<Integer> addedRelLines = new TreeSet<>();
+        List<DeletedDiffHunkDto> deletedHunks = new ArrayList<>();
         int deletedCount = 0;
         boolean touched = false;
 
@@ -245,6 +248,14 @@ public class GitDiffService {
             }
             touched = true;
             deletedCount += hunk.oldCount();
+
+            if (!hunk.deletedLines().isEmpty()) {
+                int anchor = hunk.newCount() == 0
+                        ? (hunk.newStart() - method.startLine() + 1)
+                        : (hunk.newStart() - method.startLine());
+                int clampedAnchor = Math.max(0, Math.min(totalMethodLines, anchor));
+                deletedHunks.add(new DeletedDiffHunkDto(clampedAnchor, hunk.deletedLines()));
+            }
 
             if (hunk.newCount() > 0) {
                 int overlapStart = Math.max(method.startLine(), hunkStart);
@@ -269,6 +280,7 @@ public class GitDiffService {
                 addedRelLines.size(),
                 deletedCount,
                 List.copyOf(addedRelLines),
+                List.copyOf(deletedHunks),
                 detailBuilder.apply(method)
         );
     }
@@ -278,9 +290,14 @@ public class GitDiffService {
         String currentRelPath = null;
         boolean currentIsNewFile = false;
         List<DiffHunk> currentHunks = new ArrayList<>();
+        MutableHunk activeHunk = null;
 
         for (String line : lines) {
             if (line.startsWith("diff --git ")) {
+                if (activeHunk != null) {
+                    currentHunks.add(activeHunk.toImmutable());
+                    activeHunk = null;
+                }
                 flushFileChange(result, currentRelPath, currentIsNewFile, currentHunks);
                 currentRelPath = null;
                 currentIsNewFile = false;
@@ -306,13 +323,24 @@ public class GitDiffService {
 
             Matcher matcher = HUNK_HEADER.matcher(line);
             if (matcher.matches() && currentRelPath != null) {
+                if (activeHunk != null) {
+                    currentHunks.add(activeHunk.toImmutable());
+                }
                 int oldCount = matcher.group(2) != null ? Integer.parseInt(matcher.group(2)) : 1;
                 int newStart = Integer.parseInt(matcher.group(3));
                 int newCount = matcher.group(4) != null ? Integer.parseInt(matcher.group(4)) : 1;
-                currentHunks.add(new DiffHunk(oldCount, newStart, newCount));
+                activeHunk = new MutableHunk(oldCount, newStart, newCount);
+                continue;
+            }
+
+            if (activeHunk != null && line.startsWith("-") && !line.startsWith("---")) {
+                activeHunk.deletedLines.add(line.substring(1));
             }
         }
 
+        if (activeHunk != null) {
+            currentHunks.add(activeHunk.toImmutable());
+        }
         flushFileChange(result, currentRelPath, currentIsNewFile, currentHunks);
         return result;
     }
@@ -386,7 +414,24 @@ public class GitDiffService {
         }
     }
 
-    private record DiffHunk(int oldCount, int newStart, int newCount) {
+    private record DiffHunk(int oldCount, int newStart, int newCount, List<String> deletedLines) {
+    }
+
+    private static final class MutableHunk {
+        final int oldCount;
+        final int newStart;
+        final int newCount;
+        final List<String> deletedLines = new ArrayList<>();
+
+        MutableHunk(int oldCount, int newStart, int newCount) {
+            this.oldCount = oldCount;
+            this.newStart = newStart;
+            this.newCount = newCount;
+        }
+
+        DiffHunk toImmutable() {
+            return new DiffHunk(oldCount, newStart, newCount, List.copyOf(deletedLines));
+        }
     }
 
     private record FileChange(boolean isNewFile, List<DiffHunk> hunks) {

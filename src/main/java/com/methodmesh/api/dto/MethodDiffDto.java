@@ -8,6 +8,7 @@ public record MethodDiffDto(
         int addedLineCount,
         int deletedLineCount,
         List<Integer> addedRelativeLines,
+        List<DeletedDiffHunkDto> deletedHunks,
         MethodDetailResponse method
 ) {
 }

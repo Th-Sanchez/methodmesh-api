@@ -112,6 +112,8 @@ class GitDiffApiTest {
                 .andExpect(jsonPath("$.changedMethodCount").value(2))
                 .andExpect(jsonPath("$.changedMethods[?(@.methodId=='com.demo.BillingService#calculate(int)')].changeKind",
                         hasItem("MODIFIED")))
+                .andExpect(jsonPath("$.changedMethods[?(@.methodId=='com.demo.BillingService#calculate(int)')].deletedHunks[0].lines[0]",
+                        hasItem("        return amount;")))
                 .andExpect(jsonPath("$.changedMethods[?(@.methodId=='com.demo.TaxHelper#computeTax(int)')].changeKind",
                         hasItem("ADDED")))
                 .andExpect(jsonPath("$.edges", hasSize(1)))
