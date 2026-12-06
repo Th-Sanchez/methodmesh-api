@@ -54,7 +54,11 @@ public class StartupProjectLoader implements ApplicationRunner {
             }
         }
 
-        if (openBrowser) {
+        boolean isMcpMode = args.containsOption("mcp")
+                || "true".equalsIgnoreCase(String.join("", args.getOptionValues("methodmesh.mcp") != null
+                        ? args.getOptionValues("methodmesh.mcp") : List.of()));
+
+        if (openBrowser && !isMcpMode) {
             String url = "http://localhost:" + serverPort;
             log.info("Opening MethodMesh UI at {}", url);
             openSystemBrowser(url);

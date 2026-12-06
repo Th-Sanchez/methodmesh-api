@@ -22,6 +22,7 @@ import com.methodmesh.api.dto.ProjectStatusResponse;
 import com.methodmesh.api.dto.RepoFlowDetailDto;
 import com.methodmesh.api.dto.RepoFlowSummaryDto;
 import com.methodmesh.api.dto.StacktraceResolveResponse;
+import com.methodmesh.api.dto.TelemetryTraceResponse;
 import com.methodmesh.api.dto.TypeDetailResponse;
 import com.methodmesh.api.error.MethodNotFoundException;
 import com.methodmesh.api.error.ProjectNotLoadedException;
@@ -73,6 +74,7 @@ public class ProjectStateService {
     private final DataFlowService dataFlowService;
     private final AiAssistantService aiAssistantService;
     private final ArchitectureDiagnosticsService diagnosticsService;
+    private final TelemetryTraceService telemetryTraceService;
     private final Object indexUpdateLock = new Object();
     private final AtomicReference<LoadedProjectState> currentState = new AtomicReference<>();
 
@@ -84,7 +86,8 @@ public class ProjectStateService {
             ProjectFlowsService projectFlowsService,
             DataFlowService dataFlowService,
             AiAssistantService aiAssistantService,
-            ArchitectureDiagnosticsService diagnosticsService
+            ArchitectureDiagnosticsService diagnosticsService,
+            TelemetryTraceService telemetryTraceService
     ) {
         this.indexer = indexer;
         this.stacktraceResolver = stacktraceResolver;
@@ -94,6 +97,7 @@ public class ProjectStateService {
         this.dataFlowService = dataFlowService;
         this.aiAssistantService = aiAssistantService;
         this.diagnosticsService = diagnosticsService;
+        this.telemetryTraceService = telemetryTraceService;
     }
 
     public ProjectLoadResponse loadProject(String rawProjectPath) {
@@ -219,6 +223,15 @@ public class ProjectStateService {
 
     public ProjectDiagnosticsResponse getProjectDiagnostics() {
         return requireState().diagnostics().projectSummary();
+    }
+
+    public TelemetryTraceResponse analyzeTelemetryTrace(String rawJson) {
+        LoadedProjectState state = requireState();
+        return telemetryTraceService.analyzeTrace(
+                state.index(),
+                rawJson,
+                method -> buildMethodDetailResponse(method, state)
+        );
     }
 
     public MethodImpactResponse analyzeImpact(

@@ -12,6 +12,8 @@ import com.methodmesh.api.dto.RepoFlowSummaryDto;
 import com.methodmesh.api.dto.SaveRepoFlowRequest;
 import com.methodmesh.api.dto.StacktraceRequest;
 import com.methodmesh.api.dto.StacktraceResolveResponse;
+import com.methodmesh.api.dto.TelemetryTraceRequest;
+import com.methodmesh.api.dto.TelemetryTraceResponse;
 import com.methodmesh.api.service.ProjectStateService;
 import java.util.List;
 import org.springframework.http.HttpStatus;
@@ -89,6 +91,12 @@ public class ProjectController {
     @GetMapping("/diagnostics")
     public ProjectDiagnosticsResponse getDiagnostics() {
         return projectStateService.getProjectDiagnostics();
+    }
+
+    @PostMapping("/telemetry/trace")
+    public TelemetryTraceResponse analyzeTelemetryTrace(@RequestBody TelemetryTraceRequest request) {
+        String rawJson = request != null ? request.rawJson() : null;
+        return projectStateService.analyzeTelemetryTrace(rawJson);
     }
 
     @GetMapping("/flows")
