@@ -156,7 +156,7 @@ public class JavaProjectIndexer {
         for (String raw : changedRelativePaths) {
             if (raw != null && !raw.isBlank()) {
                 String norm = raw.replace('\\', '/');
-                if (norm.endsWith(".java")) {
+                if (norm.endsWith(".java") || norm.endsWith(".kt")) {
                     normalizedChanged.add(norm);
                 }
             }
@@ -268,10 +268,28 @@ public class JavaProjectIndexer {
 
     private ParsedFileEntry parseSingleFile(
             Path projectPath,
-            Path javaFile,
+            Path sourceFile,
             String relativeFilePath,
             JavaParser javaParser
     ) {
+        if (relativeFilePath.endsWith(".kt")) {
+            KotlinFileParser.ParsedKotlinFile kt = KotlinFileParser.parseFile(sourceFile, relativeFilePath);
+            List<String> ktTypeFqns = kt.types().stream().map(IndexedType::fqn).toList();
+            return new ParsedFileEntry(
+                    relativeFilePath,
+                    kt.parsedOk(),
+                    ktTypeFqns,
+                    kt.types(),
+                    List.of(),
+                    kt.methods(),
+                    kt.abstractMethodIds(),
+                    List.of(),
+                    kt.warnings(),
+                    kt.callables(),
+                    kt.typeMetas()
+            );
+        }
+
         Map<String, IndexedType> fileTypes = new LinkedHashMap<>();
         Map<String, FallbackCallResolver.TypeContext> fileContexts = new LinkedHashMap<>();
         Map<String, IndexedMethod> fileMethodsById = new LinkedHashMap<>();
@@ -282,7 +300,7 @@ public class JavaProjectIndexer {
         boolean parsedOk = false;
 
         try {
-            String rawContent = Files.readString(javaFile, StandardCharsets.UTF_8);
+            String rawContent = Files.readString(sourceFile, StandardCharsets.UTF_8);
             List<String> fileLines = splitLines(rawContent);
             ParseResult<CompilationUnit> parseResult = javaParser.parse(rawContent);
 
@@ -324,7 +342,9 @@ public class JavaProjectIndexer {
                 List.copyOf(fileMethodsById.values()),
                 fileAbstractMethodIds,
                 List.copyOf(fileCallables),
-                List.copyOf(fileWarnings)
+                List.copyOf(fileWarnings),
+                List.of(),
+                List.of()
         );
     }
 
@@ -342,6 +362,8 @@ public class JavaProjectIndexer {
         Map<String, List<IndexedMethod>> methodsByTypeFqn = new LinkedHashMap<>();
         Set<String> abstractMethodIds = new HashSet<>();
         List<ParsedCallable> allParsedCallables = new ArrayList<>();
+        List<KotlinFileParser.KotlinCallable> allKotlinCallables = new ArrayList<>();
+        List<KotlinFileParser.KotlinTypeMetadata> allKotlinTypeMetas = new ArrayList<>();
         List<String> parseWarnings = new ArrayList<>();
         int parsedFileCount = 0;
 
@@ -363,17 +385,21 @@ public class JavaProjectIndexer {
             }
             abstractMethodIds.addAll(entry.abstractMethodIds());
             allParsedCallables.addAll(entry.parsedCallables());
+            allKotlinCallables.addAll(entry.kotlinCallables());
+            allKotlinTypeMetas.addAll(entry.kotlinTypeMetas());
         }
 
-        // Build FQN-based type hierarchy graph across all modules
-        TypeHierarchyIndex typeHierarchy = buildTypeHierarchy(typeContextsByFqn, typesByFqn);
+        // Build FQN-based type hierarchy graph across all modules (Java + Kotlin)
+        TypeHierarchyIndex typeHierarchy = buildTypeHierarchy(typeContextsByFqn, allKotlinTypeMetas, typesByFqn);
 
-        // Populate resolved class fields (and record components) now that all typesByFqn are known
+        // Populate resolved class fields (and record/data-class components) now that all typesByFqn are known
         populateTypeFields(typeContextsByFqn, typesByFqn);
+        populateKotlinTypeFields(allKotlinTypeMetas, typesByFqn);
 
-        // Build event listener index (event type FQN -> listener methods)
+        // Build event listener index (event type FQN -> listener methods across Java + Kotlin)
         Map<String, List<IndexedMethod>> eventListenersByTypeFqn = buildEventListenersIndex(
                 allParsedCallables,
+                allKotlinCallables,
                 typesByFqn,
                 methodsById
         );
@@ -408,6 +434,32 @@ public class JavaProjectIndexer {
                 if (original != null) {
                     IndexedMethod updated = original.withOutgoingCalls(outgoingCalls);
                     methodsById.put(parsed.methodId(), updated);
+                    replaceInTypeList(methodsByTypeFqn, original.declaringTypeFqn(), updated);
+                }
+            }
+
+            for (KotlinFileParser.KotlinCallable ktCallable : entry.kotlinCallables()) {
+                List<OutgoingCall> cached = mustRecomputeFile
+                        ? null
+                        : previousResolvedCalls.get(ktCallable.methodId());
+
+                List<OutgoingCall> outgoingCalls = cached != null
+                        ? cached
+                        : KotlinFileParser.resolveOutgoingCalls(
+                                ktCallable,
+                                typesByFqn,
+                                methodsById,
+                                methodsByTypeFqn,
+                                typeHierarchy,
+                                abstractMethodIds,
+                                eventListenersByTypeFqn
+                        );
+
+                nextResolvedCalls.put(ktCallable.methodId(), outgoingCalls);
+                IndexedMethod original = methodsById.get(ktCallable.methodId());
+                if (original != null) {
+                    IndexedMethod updated = original.withOutgoingCalls(outgoingCalls);
+                    methodsById.put(ktCallable.methodId(), updated);
                     replaceInTypeList(methodsByTypeFqn, original.declaringTypeFqn(), updated);
                 }
             }
@@ -536,6 +588,7 @@ public class JavaProjectIndexer {
 
     private TypeHierarchyIndex buildTypeHierarchy(
             Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn,
+            List<KotlinFileParser.KotlinTypeMetadata> kotlinTypeMetas,
             Map<String, IndexedType> typesByFqn
     ) {
         Map<String, Set<String>> directParentsByChild = new LinkedHashMap<>();
@@ -570,7 +623,46 @@ public class JavaProjectIndexer {
             }
         }
 
+        for (KotlinFileParser.KotlinTypeMetadata ktMeta : kotlinTypeMetas) {
+            Set<String> parents = new LinkedHashSet<>();
+            for (String superType : ktMeta.superTypes()) {
+                KotlinFileParser.resolveProjectTypeFqn(
+                        superType, ktMeta.packageName(), ktMeta.explicitImports(), ktMeta.wildcardImports(), typesByFqn
+                ).ifPresent(parents::add);
+            }
+            if (!parents.isEmpty()) {
+                directParentsByChild.put(ktMeta.fqn(), parents);
+            }
+        }
+
         return new TypeHierarchyIndex(typesByFqn, directParentsByChild);
+    }
+
+    private void populateKotlinTypeFields(
+            List<KotlinFileParser.KotlinTypeMetadata> kotlinTypeMetas,
+            Map<String, IndexedType> typesByFqn
+    ) {
+        for (KotlinFileParser.KotlinTypeMetadata meta : kotlinTypeMetas) {
+            IndexedType existing = typesByFqn.get(meta.fqn());
+            if (existing == null || meta.rawFields().isEmpty()) {
+                continue;
+            }
+            List<IndexedField> resolvedFields = new ArrayList<>();
+            for (KotlinFileParser.RawField raw : meta.rawFields()) {
+                Optional<String> fqn = KotlinFileParser.resolveProjectTypeFqn(
+                        raw.typeName(), meta.packageName(), meta.explicitImports(), meta.wildcardImports(), typesByFqn
+                );
+                resolvedFields.add(new IndexedField(
+                        raw.name(),
+                        raw.typeName(),
+                        fqn.orElse(null),
+                        raw.modifiers(),
+                        raw.annotations(),
+                        fqn.isPresent()
+                ));
+            }
+            typesByFqn.put(meta.fqn(), existing.withFields(resolvedFields));
+        }
     }
 
     private CombinedTypeSolver buildTypeSolver(List<Path> sourceRoots) {
@@ -586,11 +678,14 @@ public class JavaProjectIndexer {
         try (Stream<Path> stream = Files.walk(sourceRoot)) {
             return stream
                     .filter(Files::isRegularFile)
-                    .filter(path -> path.toString().endsWith(".java"))
+                    .filter(path -> {
+                        String s = path.toString();
+                        return s.endsWith(".java") || s.endsWith(".kt");
+                    })
                     .sorted(Comparator.comparing(Path::toString))
                     .toList();
         } catch (IOException e) {
-            throw new IllegalStateException("Failed to list Java files in source root: " + sourceRoot, e);
+            throw new IllegalStateException("Failed to list source files in source root: " + sourceRoot, e);
         }
     }
 
@@ -1680,6 +1775,7 @@ public class JavaProjectIndexer {
 
     private Map<String, List<IndexedMethod>> buildEventListenersIndex(
             List<ParsedCallable> parsedCallables,
+            List<KotlinFileParser.KotlinCallable> kotlinCallables,
             Map<String, IndexedType> typesByFqn,
             Map<String, IndexedMethod> methodsById
     ) {
@@ -1724,6 +1820,29 @@ public class JavaProjectIndexer {
                     list.add(indexed);
                 }
             }
+        }
+
+        // Kotlin @EventListener / @TransactionalEventListener / @ApplicationModuleListener
+        for (KotlinFileParser.KotlinCallable kt : kotlinCallables) {
+            IndexedMethod indexed = methodsById.get(kt.methodId());
+            if (indexed == null) {
+                continue;
+            }
+            boolean isListener = kt.annotations().stream()
+                    .anyMatch(a -> EVENT_LISTENER_ANNOTATIONS.contains(a.name()));
+            if (!isListener || kt.paramTypesByName().isEmpty()) {
+                continue;
+            }
+            String firstParamType = kt.paramTypesByName().values().iterator().next();
+            KotlinFileParser.resolveProjectTypeFqn(
+                    firstParamType, kt.packageName(), kt.explicitImports(), kt.wildcardImports(), typesByFqn
+            ).ifPresent(eventFqn -> {
+                listenersByEventType.computeIfAbsent(eventFqn, k -> new ArrayList<>());
+                List<IndexedMethod> list = listenersByEventType.get(eventFqn);
+                if (list.stream().noneMatch(m -> m.id().equals(indexed.id()))) {
+                    list.add(indexed);
+                }
+            });
         }
 
         return listenersByEventType;
@@ -1985,7 +2104,9 @@ public class JavaProjectIndexer {
             List<IndexedMethod> baseMethods,
             Set<String> abstractMethodIds,
             List<ParsedCallable> parsedCallables,
-            List<String> parseWarnings
+            List<String> parseWarnings,
+            List<KotlinFileParser.KotlinCallable> kotlinCallables,
+            List<KotlinFileParser.KotlinTypeMetadata> kotlinTypeMetas
     ) {
     }
 

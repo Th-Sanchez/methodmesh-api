@@ -210,7 +210,8 @@ public class ProjectFileWatcherService {
                     continue;
                 }
 
-                if (name.toString().endsWith(".java")) {
+                String fileNameStr = name.toString();
+                if (fileNameStr.endsWith(".java") || fileNameStr.endsWith(".kt")) {
                     String relative = projectRoot.relativize(child).toString().replace('\\', '/');
                     javaChanges.add(relative);
                 }

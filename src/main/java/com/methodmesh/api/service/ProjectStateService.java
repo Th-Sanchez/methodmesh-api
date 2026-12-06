@@ -1,6 +1,9 @@
 package com.methodmesh.api.service;
 
 import com.methodmesh.analyzer.JavaProjectIndexer;
+import com.methodmesh.api.dto.AiAnalyzeRequest;
+import com.methodmesh.api.dto.AiAnalyzeResponse;
+import com.methodmesh.api.dto.DataFlowResponse;
 import com.methodmesh.api.dto.ExpandedEdgeDto;
 import com.methodmesh.api.dto.GitDiffResponse;
 import com.methodmesh.api.dto.GitRefsResponse;
@@ -64,6 +67,8 @@ public class ProjectStateService {
     private final ProjectFileWatcherService fileWatcherService;
     private final GitDiffService gitDiffService;
     private final ProjectFlowsService projectFlowsService;
+    private final DataFlowService dataFlowService;
+    private final AiAssistantService aiAssistantService;
     private final Object indexUpdateLock = new Object();
     private final AtomicReference<LoadedProjectState> currentState = new AtomicReference<>();
 
@@ -72,13 +77,17 @@ public class ProjectStateService {
             StacktraceResolver stacktraceResolver,
             ProjectFileWatcherService fileWatcherService,
             GitDiffService gitDiffService,
-            ProjectFlowsService projectFlowsService
+            ProjectFlowsService projectFlowsService,
+            DataFlowService dataFlowService,
+            AiAssistantService aiAssistantService
     ) {
         this.indexer = indexer;
         this.stacktraceResolver = stacktraceResolver;
         this.fileWatcherService = fileWatcherService;
         this.gitDiffService = gitDiffService;
         this.projectFlowsService = projectFlowsService;
+        this.dataFlowService = dataFlowService;
+        this.aiAssistantService = aiAssistantService;
     }
 
     public ProjectLoadResponse loadProject(String rawProjectPath) {
@@ -188,6 +197,16 @@ public class ProjectStateService {
     public void deleteRepoFlow(String flowId) {
         Path projectRoot = Path.of(requireState().index().getProjectPath());
         projectFlowsService.deleteFlow(projectRoot, flowId);
+    }
+
+    public DataFlowResponse traceDataFlow(String methodId, String symbol, List<String> canvasMethodIds) {
+        ProjectIndex index = requireState().index();
+        return dataFlowService.trace(index, methodId, symbol, canvasMethodIds);
+    }
+
+    public AiAnalyzeResponse analyzeWithAi(AiAnalyzeRequest request) {
+        LoadedProjectState state = requireState();
+        return aiAssistantService.analyze(state.index(), state.incomingCallersByMethodId(), request);
     }
 
     public MethodSearchResponse searchMethods(String query, boolean onlyEntryPoints, Integer requestedLimit) {

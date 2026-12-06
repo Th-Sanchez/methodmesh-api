@@ -1,10 +1,14 @@
 package com.methodmesh.api.controller;
 
+import com.methodmesh.api.dto.DataFlowRequest;
+import com.methodmesh.api.dto.DataFlowResponse;
 import com.methodmesh.api.dto.MethodDetailResponse;
 import com.methodmesh.api.dto.MethodExpandResponse;
 import com.methodmesh.api.dto.MethodPathsResponse;
 import com.methodmesh.api.service.ProjectStateService;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -49,5 +53,17 @@ public class MethodController {
             @RequestParam(name = "maxPaths", required = false) Integer maxPaths
     ) {
         return projectStateService.findPaths(fromMethodId, toMethodId, maxDepth, maxPaths);
+    }
+
+    @PostMapping("/dataflow")
+    public DataFlowResponse traceDataFlow(@RequestBody DataFlowRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("Request body must not be null");
+        }
+        return projectStateService.traceDataFlow(
+                request.methodId(),
+                request.symbol(),
+                request.canvasMethodIds()
+        );
     }
 }

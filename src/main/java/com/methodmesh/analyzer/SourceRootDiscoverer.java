@@ -18,6 +18,8 @@ public class SourceRootDiscoverer {
 
     private static final Path STANDARD_JAVA_SOURCE_SUFFIX = Path.of("src", "main", "java");
     private static final Path STANDARD_JAVA_TEST_SUFFIX = Path.of("src", "test", "java");
+    private static final Path STANDARD_KOTLIN_SOURCE_SUFFIX = Path.of("src", "main", "kotlin");
+    private static final Path STANDARD_KOTLIN_TEST_SUFFIX = Path.of("src", "test", "kotlin");
 
     private static final Set<String> IGNORED_DIRECTORIES = Set.of(
             ".git",
@@ -50,8 +52,7 @@ public class SourceRootDiscoverer {
             throw new IllegalArgumentException("Project path is not a directory: " + projectPath);
         }
 
-        if (projectPath.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)
-                || (includeTests && projectPath.endsWith(STANDARD_JAVA_TEST_SUFFIX))) {
+        if (isMatchingSourceRoot(projectPath, includeTests)) {
             return List.of(projectPath);
         }
 
@@ -67,8 +68,7 @@ public class SourceRootDiscoverer {
                         }
                     }
 
-                    if (dir.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)
-                            || (includeTests && dir.endsWith(STANDARD_JAVA_TEST_SUFFIX))) {
+                    if (isMatchingSourceRoot(dir, includeTests)) {
                         discovered.add(dir);
                         return FileVisitResult.SKIP_SUBTREE;
                     }
@@ -101,9 +101,17 @@ public class SourceRootDiscoverer {
         return List.of();
     }
 
+    private boolean isMatchingSourceRoot(Path dir, boolean includeTests) {
+        return dir.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)
+                || dir.endsWith(STANDARD_KOTLIN_SOURCE_SUFFIX)
+                || (includeTests && (dir.endsWith(STANDARD_JAVA_TEST_SUFFIX)
+                        || dir.endsWith(STANDARD_KOTLIN_TEST_SUFFIX)));
+    }
+
     private boolean containsJavaFiles(Path directory) {
         try (Stream<Path> stream = Files.walk(directory)) {
-            return stream.anyMatch(path -> Files.isRegularFile(path) && path.toString().endsWith(".java"));
+            return stream.anyMatch(path -> Files.isRegularFile(path)
+                    && (path.toString().endsWith(".java") || path.toString().endsWith(".kt")));
         } catch (IOException e) {
             return false;
         }

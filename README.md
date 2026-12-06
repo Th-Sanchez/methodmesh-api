@@ -4,8 +4,8 @@ Backend local de análise estática Java para o **MethodMesh** (Java Spatial Cod
 
 ## Recursos
 
-- Descoberta automática de todos os `src/main/java` (projetos simples e multi-módulo Maven/Gradle, ignorando `target/`, `build/`, `.git/`, `node_modules/`).
-- Indexação em duas passadas com `JavaParser` (Java 21) e `CombinedTypeSolver`.
+- Descoberta automática de todos os `src/main/java` e `src/main/kotlin` (e opcionalmente `src/test/java` / `src/test/kotlin`, suportando projetos simples e multi-módulo Maven/Gradle, ignorando `target/`, `build/`, `.git/`, `node_modules/`).
+- Indexação híbrida **Java + Kotlin** com `JavaParser` (Java 21), `CombinedTypeSolver` e `KotlinFileParser` com interoperabilidade Java ↔ Kotlin.
 - Detecção de pontos de entrada categorizados (`HTTP`, `MAIN`, `EVENT`, `SCHEDULED`, `KAFKA`, `RABBIT`).
 - Resolução polimórfica de interfaces/classes abstratas (`DIRECT`, `INTERFACE_SINGLE_IMPL`, `INTERFACE_MULTI_IMPL`, `INTERFACE_NO_IMPL`) e eventos Spring (`publishEvent` → `@EventListener` / `@TransactionalEventListener` / `@ApplicationModuleListener`).
 - Fallback resiliente para **Lombok** (`@Data`, `@Getter`, `@RequiredArgsConstructor`), getters encadeados, `MethodReferenceExpr` e dependências externas ausentes.
@@ -69,6 +69,8 @@ Gera um único JAR executável contendo backend + frontend embutido:
 | `GET` | `/api/methods?id=<methodSignatureId>` | Código-fonte, chamadas, `incomingCallers`, campos e tipos referenciados |
 | `GET` | `/api/methods/expand?id=&maxDepth=&maxNodes=` | Expande subgrafo de chamadas em BFS |
 | `GET` | `/api/methods/paths?from=&to=&maxDepth=&maxPaths=` | Encontra caminhos mais curtos entre dois métodos |
+| `POST` | `/api/methods/dataflow` | Rastreia fluxo de dados de um símbolo/parâmetro entre os nós abertos |
+| `POST` | `/api/ai/analyze` | Síntese arquitetural local ou via provedor LLM (OpenAI/Ollama) para fluxo, PR diff ou stacktrace |
 | `GET` | `/api/types?fqn=<typeFqn>` | Definição completa, campos e métodos de um tipo do projeto |
 
 ## Testes
