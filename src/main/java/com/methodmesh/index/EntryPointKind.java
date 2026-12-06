@@ -7,5 +7,6 @@ public enum EntryPointKind {
     SCHEDULED,
     KAFKA,
     RABBIT,
+    TEST,
     NONE
 }

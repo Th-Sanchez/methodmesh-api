@@ -10,6 +10,7 @@ public record ProjectLoadResponse(
         Instant indexedAt,
         ProjectStatsDto stats,
         List<MethodSummaryDto> entryPoints,
-        List<String> warnings
+        List<String> warnings,
+        boolean includeTests
 ) {
 }

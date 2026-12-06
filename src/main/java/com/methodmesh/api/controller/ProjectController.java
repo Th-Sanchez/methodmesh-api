@@ -6,15 +6,23 @@ import com.methodmesh.api.dto.LoadProjectRequest;
 import com.methodmesh.api.dto.MethodSearchResponse;
 import com.methodmesh.api.dto.ProjectLoadResponse;
 import com.methodmesh.api.dto.ProjectStatusResponse;
+import com.methodmesh.api.dto.RepoFlowDetailDto;
+import com.methodmesh.api.dto.RepoFlowSummaryDto;
+import com.methodmesh.api.dto.SaveRepoFlowRequest;
 import com.methodmesh.api.dto.StacktraceRequest;
 import com.methodmesh.api.dto.StacktraceResolveResponse;
 import com.methodmesh.api.service.ProjectStateService;
+import java.util.List;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -31,7 +39,8 @@ public class ProjectController {
     @PostMapping("/load")
     public ProjectLoadResponse loadProject(@RequestBody LoadProjectRequest request) {
         String projectPath = request != null ? request.projectPath() : null;
-        return projectStateService.loadProject(projectPath);
+        boolean includeTests = request != null && request.resolvedIncludeTests();
+        return projectStateService.loadProject(projectPath, includeTests);
     }
 
     @GetMapping("/status")
@@ -40,8 +49,10 @@ public class ProjectController {
     }
 
     @PostMapping("/reload")
-    public ProjectLoadResponse reloadProject() {
-        return projectStateService.reloadProject();
+    public ProjectLoadResponse reloadProject(
+            @RequestParam(name = "includeTests", required = false) Boolean includeTests
+    ) {
+        return projectStateService.reloadProject(includeTests);
     }
 
     @GetMapping("/methods")
@@ -72,5 +83,28 @@ public class ProjectController {
     @GetMapping("/git/diff")
     public GitDiffResponse getGitDiff(@RequestParam(name = "base", required = false) String baseRef) {
         return projectStateService.getGitDiff(baseRef);
+    }
+
+    @GetMapping("/flows")
+    public List<RepoFlowSummaryDto> listRepoFlows() {
+        return projectStateService.listRepoFlows();
+    }
+
+    @GetMapping("/flows/{id}")
+    public RepoFlowDetailDto getRepoFlow(@PathVariable("id") String id) {
+        return projectStateService.getRepoFlow(id);
+    }
+
+    @PostMapping("/flows")
+    public RepoFlowDetailDto saveRepoFlow(@RequestBody SaveRepoFlowRequest request) {
+        String name = request != null ? request.name() : null;
+        String content = request != null ? request.content() : null;
+        return projectStateService.saveRepoFlow(name, content);
+    }
+
+    @DeleteMapping("/flows/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteRepoFlow(@PathVariable("id") String id) {
+        projectStateService.deleteRepoFlow(id);
     }
 }

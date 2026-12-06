@@ -9,9 +9,10 @@ public record ProjectStatusResponse(
         String projectPath,
         List<String> sourceRoots,
         Instant indexedAt,
-        ProjectStatsDto stats
+        ProjectStatsDto stats,
+        boolean includeTests
 ) {
     public static ProjectStatusResponse notLoaded() {
-        return new ProjectStatusResponse(false, null, null, List.of(), null, null);
+        return new ProjectStatusResponse(false, null, null, List.of(), null, null, false);
     }
 }

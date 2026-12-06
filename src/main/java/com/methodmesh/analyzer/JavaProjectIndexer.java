@@ -68,6 +68,13 @@ import org.springframework.stereotype.Service;
 public class JavaProjectIndexer {
 
     private static final Set<String> CONTROLLER_ANNOTATIONS = Set.of("RestController", "Controller");
+    private static final Set<String> TEST_ANNOTATIONS = Set.of(
+            "Test",
+            "ParameterizedTest",
+            "RepeatedTest",
+            "TestFactory",
+            "TestTemplate"
+    );
     private static final Set<String> EVENT_LISTENER_ANNOTATIONS = Set.of(
             "EventListener",
             "TransactionalEventListener",
@@ -83,6 +90,15 @@ public class JavaProjectIndexer {
             "RequestMapping", "REQUEST"
     );
 
+    private static final Map<String, String> HTTP_EXCHANGE_METHODS = Map.of(
+            "GetExchange", "GET",
+            "PostExchange", "POST",
+            "PutExchange", "PUT",
+            "DeleteExchange", "DELETE",
+            "PatchExchange", "PATCH",
+            "HttpExchange", "HTTP"
+    );
+
     private final SourceRootDiscoverer sourceRootDiscoverer;
 
     public JavaProjectIndexer(SourceRootDiscoverer sourceRootDiscoverer) {
@@ -90,69 +106,263 @@ public class JavaProjectIndexer {
     }
 
     public ProjectIndex indexProject(Path rawProjectPath) {
+        return indexProject(rawProjectPath, false);
+    }
+
+    public ProjectIndex indexProject(Path rawProjectPath, boolean includeTests) {
+        return indexProjectSession(rawProjectPath, includeTests).index();
+    }
+
+    public IndexedProjectSession indexProjectSession(Path rawProjectPath, boolean includeTests) {
         Path projectPath = rawProjectPath.toAbsolutePath().normalize();
-        List<Path> sourceRoots = sourceRootDiscoverer.discover(projectPath);
+        List<Path> sourceRoots = sourceRootDiscoverer.discover(projectPath, includeTests);
 
         if (sourceRoots.isEmpty()) {
             throw new IllegalArgumentException("No Java source roots found under: " + projectPath);
         }
 
+        JavaParser javaParser = buildJavaParser(sourceRoots);
+        Map<String, ParsedFileEntry> filesByRelativePath = new LinkedHashMap<>();
+
+        for (Path sourceRoot : sourceRoots) {
+            for (Path javaFile : collectJavaFiles(sourceRoot)) {
+                String relativeFilePath = toNormalizedRelativePath(projectPath, javaFile);
+                ParsedFileEntry entry = parseSingleFile(projectPath, javaFile, relativeFilePath, javaParser);
+                filesByRelativePath.put(relativeFilePath, entry);
+            }
+        }
+
+        return assembleSession(
+                projectPath,
+                sourceRoots,
+                includeTests,
+                filesByRelativePath,
+                Map.of(),
+                null
+        );
+    }
+
+    public IncrementalUpdateResult updateFiles(
+            IndexedProjectSession previousSession,
+            List<String> changedRelativePaths
+    ) {
+        if (changedRelativePaths == null || changedRelativePaths.isEmpty()) {
+            return new IncrementalUpdateResult(previousSession, 0, true);
+        }
+
+        Path projectPath = previousSession.projectPath();
+        List<Path> sourceRoots = previousSession.sourceRoots();
+        Set<String> normalizedChanged = new LinkedHashSet<>();
+        for (String raw : changedRelativePaths) {
+            if (raw != null && !raw.isBlank()) {
+                String norm = raw.replace('\\', '/');
+                if (norm.endsWith(".java")) {
+                    normalizedChanged.add(norm);
+                }
+            }
+        }
+
+        if (normalizedChanged.isEmpty()) {
+            return new IncrementalUpdateResult(previousSession, 0, true);
+        }
+
+        JavaParser freshParser = buildJavaParser(sourceRoots);
+        Map<String, ParsedFileEntry> updatedFiles = new LinkedHashMap<>(previousSession.filesByRelativePath());
+
+        Set<String> changedTypeFqns = new HashSet<>();
+        Set<String> changedMethodIds = new HashSet<>();
+        Set<String> filesToRecomputeCalls = new LinkedHashSet<>();
+        boolean structuralChange = false;
+        boolean eventListenersChanged = false;
+        int reparsedCount = 0;
+
+        for (String relPath : normalizedChanged) {
+            ParsedFileEntry oldEntry = updatedFiles.get(relPath);
+            if (oldEntry != null) {
+                changedTypeFqns.addAll(oldEntry.typeFqns());
+                oldEntry.baseMethods().forEach(m -> changedMethodIds.add(m.id()));
+            }
+
+            Path absFile = projectPath.resolve(relPath).normalize();
+            if (!Files.isRegularFile(absFile)) {
+                if (oldEntry != null) {
+                    updatedFiles.remove(relPath);
+                    structuralChange = true;
+                    if (hasEventListeners(oldEntry)) {
+                        eventListenersChanged = true;
+                    }
+                    reparsedCount++;
+                }
+                continue;
+            }
+
+            ParsedFileEntry newEntry = parseSingleFile(projectPath, absFile, relPath, freshParser);
+            updatedFiles.put(relPath, newEntry);
+            filesToRecomputeCalls.add(relPath);
+            changedTypeFqns.addAll(newEntry.typeFqns());
+            newEntry.baseMethods().forEach(m -> changedMethodIds.add(m.id()));
+            reparsedCount++;
+
+            if (isStructuralChange(oldEntry, newEntry)) {
+                structuralChange = true;
+            }
+            if (hasEventListeners(oldEntry) || hasEventListeners(newEntry)) {
+                if (!eventListenerSignatureSet(oldEntry).equals(eventListenerSignatureSet(newEntry))) {
+                    eventListenersChanged = true;
+                }
+            }
+        }
+
+        if (reparsedCount == 0) {
+            return new IncrementalUpdateResult(previousSession, 0, true);
+        }
+
+        // If types, hierarchy, method signatures, or event listeners changed, also re-parse & recompute
+        // any unchanged file whose cached calls touched affected types/methods or had unresolved calls
+        if (structuralChange || eventListenersChanged) {
+            Set<String> extraFilesToReparse = new LinkedHashSet<>();
+            for (ParsedFileEntry entry : updatedFiles.values()) {
+                if (filesToRecomputeCalls.contains(entry.relativeFilePath())) {
+                    continue;
+                }
+                if (fileDependsOnChanges(
+                        entry,
+                        previousSession.resolvedCallsByMethodId(),
+                        changedTypeFqns,
+                        changedMethodIds,
+                        eventListenersChanged
+                )) {
+                    extraFilesToReparse.add(entry.relativeFilePath());
+                }
+            }
+
+            for (String extraRelPath : extraFilesToReparse) {
+                Path absFile = projectPath.resolve(extraRelPath).normalize();
+                if (Files.isRegularFile(absFile)) {
+                    updatedFiles.put(extraRelPath, parseSingleFile(projectPath, absFile, extraRelPath, freshParser));
+                    filesToRecomputeCalls.add(extraRelPath);
+                    reparsedCount++;
+                }
+            }
+        }
+
+        IndexedProjectSession nextSession = assembleSession(
+                projectPath,
+                sourceRoots,
+                previousSession.includeTests(),
+                updatedFiles,
+                previousSession.resolvedCallsByMethodId(),
+                filesToRecomputeCalls
+        );
+        return new IncrementalUpdateResult(nextSession, reparsedCount, true);
+    }
+
+    private JavaParser buildJavaParser(List<Path> sourceRoots) {
         CombinedTypeSolver typeSolver = buildTypeSolver(sourceRoots);
         ParserConfiguration configuration = new ParserConfiguration()
                 .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21)
                 .setTabSize(1)
                 .setSymbolResolver(new JavaSymbolSolver(typeSolver));
+        return new JavaParser(configuration);
+    }
 
-        JavaParser javaParser = new JavaParser(configuration);
+    private ParsedFileEntry parseSingleFile(
+            Path projectPath,
+            Path javaFile,
+            String relativeFilePath,
+            JavaParser javaParser
+    ) {
+        Map<String, IndexedType> fileTypes = new LinkedHashMap<>();
+        Map<String, FallbackCallResolver.TypeContext> fileContexts = new LinkedHashMap<>();
+        Map<String, IndexedMethod> fileMethodsById = new LinkedHashMap<>();
+        Map<String, List<IndexedMethod>> fileMethodsByType = new LinkedHashMap<>();
+        Set<String> fileAbstractMethodIds = new HashSet<>();
+        List<ParsedCallable> fileCallables = new ArrayList<>();
+        List<String> fileWarnings = new ArrayList<>();
+        boolean parsedOk = false;
 
+        try {
+            String rawContent = Files.readString(javaFile, StandardCharsets.UTF_8);
+            List<String> fileLines = splitLines(rawContent);
+            ParseResult<CompilationUnit> parseResult = javaParser.parse(rawContent);
+
+            if (parseResult.getResult().isEmpty()) {
+                fileWarnings.add("Failed to parse " + relativeFilePath + ": " + parseResult.getProblems());
+            } else {
+                parsedOk = true;
+                CompilationUnit cu = parseResult.getResult().get();
+                String packageName = cu.getPackageDeclaration()
+                        .map(pd -> pd.getNameAsString())
+                        .orElse("");
+
+                for (TypeDeclaration<?> topLevelType : cu.getTypes()) {
+                    catalogTypeRecursive(
+                            cu,
+                            topLevelType,
+                            packageName,
+                            relativeFilePath,
+                            fileLines,
+                            fileTypes,
+                            fileContexts,
+                            fileMethodsById,
+                            fileMethodsByType,
+                            fileAbstractMethodIds,
+                            fileCallables
+                    );
+                }
+            }
+        } catch (Exception e) {
+            fileWarnings.add("Error reading/parsing " + relativeFilePath + ": " + e.getMessage());
+        }
+
+        return new ParsedFileEntry(
+                relativeFilePath,
+                parsedOk,
+                List.copyOf(fileTypes.keySet()),
+                List.copyOf(fileTypes.values()),
+                List.copyOf(fileContexts.values()),
+                List.copyOf(fileMethodsById.values()),
+                fileAbstractMethodIds,
+                List.copyOf(fileCallables),
+                List.copyOf(fileWarnings)
+        );
+    }
+
+    private IndexedProjectSession assembleSession(
+            Path projectPath,
+            List<Path> sourceRoots,
+            boolean includeTests,
+            Map<String, ParsedFileEntry> filesByRelativePath,
+            Map<String, List<OutgoingCall>> previousResolvedCalls,
+            Set<String> filesToRecomputeCalls
+    ) {
         Map<String, IndexedType> typesByFqn = new LinkedHashMap<>();
         Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn = new LinkedHashMap<>();
         Map<String, IndexedMethod> methodsById = new LinkedHashMap<>();
         Map<String, List<IndexedMethod>> methodsByTypeFqn = new LinkedHashMap<>();
         Set<String> abstractMethodIds = new HashSet<>();
-        List<ParsedCallable> parsedCallables = new ArrayList<>();
+        List<ParsedCallable> allParsedCallables = new ArrayList<>();
         List<String> parseWarnings = new ArrayList<>();
         int parsedFileCount = 0;
 
-        // Pass 1: Parse all Java files and catalog every type and method
-        for (Path sourceRoot : sourceRoots) {
-            for (Path javaFile : collectJavaFiles(sourceRoot)) {
-                String relativeFilePath = toNormalizedRelativePath(projectPath, javaFile);
-                try {
-                    String rawContent = Files.readString(javaFile, StandardCharsets.UTF_8);
-                    List<String> fileLines = splitLines(rawContent);
-                    ParseResult<CompilationUnit> parseResult = javaParser.parse(rawContent);
-
-                    if (parseResult.getResult().isEmpty()) {
-                        parseWarnings.add("Failed to parse " + relativeFilePath + ": " + parseResult.getProblems());
-                        continue;
-                    }
-
-                    parsedFileCount++;
-                    CompilationUnit cu = parseResult.getResult().get();
-                    String packageName = cu.getPackageDeclaration()
-                            .map(pd -> pd.getNameAsString())
-                            .orElse("");
-
-                    for (TypeDeclaration<?> topLevelType : cu.getTypes()) {
-                        catalogTypeRecursive(
-                                cu,
-                                topLevelType,
-                                packageName,
-                                relativeFilePath,
-                                fileLines,
-                                typesByFqn,
-                                typeContextsByFqn,
-                                methodsById,
-                                methodsByTypeFqn,
-                                abstractMethodIds,
-                                parsedCallables
-                        );
-                    }
-                } catch (Exception e) {
-                    parseWarnings.add("Error reading/parsing " + relativeFilePath + ": " + e.getMessage());
-                }
+        for (ParsedFileEntry entry : filesByRelativePath.values()) {
+            if (entry.parsedOk()) {
+                parsedFileCount++;
             }
+            parseWarnings.addAll(entry.parseWarnings());
+            for (IndexedType type : entry.baseTypes()) {
+                typesByFqn.put(type.fqn(), type);
+                methodsByTypeFqn.computeIfAbsent(type.fqn(), k -> new ArrayList<>());
+            }
+            for (FallbackCallResolver.TypeContext ctx : entry.typeContexts()) {
+                typeContextsByFqn.put(ctx.fqn(), ctx);
+            }
+            for (IndexedMethod method : entry.baseMethods()) {
+                methodsById.put(method.id(), method);
+                methodsByTypeFqn.computeIfAbsent(method.declaringTypeFqn(), k -> new ArrayList<>()).add(method);
+            }
+            abstractMethodIds.addAll(entry.abstractMethodIds());
+            allParsedCallables.addAll(entry.parsedCallables());
         }
 
         // Build FQN-based type hierarchy graph across all modules
@@ -163,29 +373,43 @@ public class JavaProjectIndexer {
 
         // Build event listener index (event type FQN -> listener methods)
         Map<String, List<IndexedMethod>> eventListenersByTypeFqn = buildEventListenersIndex(
-                parsedCallables,
+                allParsedCallables,
                 typesByFqn,
                 methodsById
         );
 
-        // Pass 2: Resolve outgoing calls (including polymorphic interfaces, Spring Data, events, MethodReferenceExpr & Lombok fallback)
-        for (ParsedCallable parsed : parsedCallables) {
-            List<OutgoingCall> outgoingCalls = extractOutgoingCalls(
-                    parsed,
-                    typeContextsByFqn,
-                    typesByFqn,
-                    methodsById,
-                    methodsByTypeFqn,
-                    typeHierarchy,
-                    abstractMethodIds,
-                    eventListenersByTypeFqn
-            );
+        Map<String, List<OutgoingCall>> nextResolvedCalls = new LinkedHashMap<>();
 
-            IndexedMethod original = methodsById.get(parsed.methodId());
-            if (original != null) {
-                IndexedMethod updated = original.withOutgoingCalls(outgoingCalls);
-                methodsById.put(parsed.methodId(), updated);
-                replaceInTypeList(methodsByTypeFqn, original.declaringTypeFqn(), updated);
+        // Pass 2: Resolve outgoing calls (reusing cached results for unaffected files during incremental updates)
+        for (ParsedFileEntry entry : filesByRelativePath.values()) {
+            boolean mustRecomputeFile = filesToRecomputeCalls == null
+                    || filesToRecomputeCalls.contains(entry.relativeFilePath());
+
+            for (ParsedCallable parsed : entry.parsedCallables()) {
+                List<OutgoingCall> cached = mustRecomputeFile
+                        ? null
+                        : previousResolvedCalls.get(parsed.methodId());
+
+                List<OutgoingCall> outgoingCalls = cached != null
+                        ? cached
+                        : extractOutgoingCalls(
+                                parsed,
+                                typeContextsByFqn,
+                                typesByFqn,
+                                methodsById,
+                                methodsByTypeFqn,
+                                typeHierarchy,
+                                abstractMethodIds,
+                                eventListenersByTypeFqn
+                        );
+
+                nextResolvedCalls.put(parsed.methodId(), outgoingCalls);
+                IndexedMethod original = methodsById.get(parsed.methodId());
+                if (original != null) {
+                    IndexedMethod updated = original.withOutgoingCalls(outgoingCalls);
+                    methodsById.put(parsed.methodId(), updated);
+                    replaceInTypeList(methodsByTypeFqn, original.declaringTypeFqn(), updated);
+                }
             }
         }
 
@@ -197,7 +421,7 @@ public class JavaProjectIndexer {
                 ? projectPath.getFileName().toString()
                 : projectPath.toString();
 
-        return new ProjectIndex(
+        ProjectIndex index = new ProjectIndex(
                 projectName,
                 projectPath.toString(),
                 relativeSourceRoots,
@@ -207,8 +431,107 @@ public class JavaProjectIndexer {
                 methodsByTypeFqn,
                 typeHierarchy,
                 parsedFileCount,
-                parseWarnings
+                parseWarnings,
+                includeTests
         );
+
+        return new IndexedProjectSession(
+                index,
+                projectPath,
+                List.copyOf(sourceRoots),
+                includeTests,
+                Map.copyOf(filesByRelativePath),
+                Map.copyOf(nextResolvedCalls)
+        );
+    }
+
+    private boolean isStructuralChange(ParsedFileEntry oldEntry, ParsedFileEntry newEntry) {
+        if (oldEntry == null || newEntry == null) {
+            return true;
+        }
+        if (!oldEntry.typeFqns().equals(newEntry.typeFqns())) {
+            return true;
+        }
+        Map<String, IndexedType> oldTypes = new LinkedHashMap<>();
+        oldEntry.baseTypes().forEach(t -> oldTypes.put(t.fqn(), t));
+        for (IndexedType newType : newEntry.baseTypes()) {
+            IndexedType oldType = oldTypes.get(newType.fqn());
+            if (oldType == null
+                    || oldType.kind() != newType.kind()
+                    || oldType.isAbstract() != newType.isAbstract()
+                    || !java.util.Objects.equals(oldType.superClass(), newType.superClass())
+                    || !oldType.interfaces().equals(newType.interfaces())) {
+                return true;
+            }
+        }
+        Set<String> oldMethodIds = new LinkedHashSet<>();
+        oldEntry.baseMethods().forEach(m -> oldMethodIds.add(m.id()));
+        Set<String> newMethodIds = new LinkedHashSet<>();
+        newEntry.baseMethods().forEach(m -> newMethodIds.add(m.id()));
+        return !oldMethodIds.equals(newMethodIds)
+                || !oldEntry.abstractMethodIds().equals(newEntry.abstractMethodIds());
+    }
+
+    private boolean hasEventListeners(ParsedFileEntry entry) {
+        if (entry == null) {
+            return false;
+        }
+        return entry.baseMethods().stream().anyMatch(m -> m.entryPointKind() == EntryPointKind.EVENT);
+    }
+
+    private Set<String> eventListenerSignatureSet(ParsedFileEntry entry) {
+        if (entry == null) {
+            return Set.of();
+        }
+        Set<String> set = new LinkedHashSet<>();
+        for (IndexedMethod m : entry.baseMethods()) {
+            if (m.entryPointKind() == EntryPointKind.EVENT) {
+                set.add(m.id() + "::" + m.annotations());
+            }
+        }
+        return set;
+    }
+
+    private boolean fileDependsOnChanges(
+            ParsedFileEntry entry,
+            Map<String, List<OutgoingCall>> previousResolvedCalls,
+            Set<String> changedTypeFqns,
+            Set<String> changedMethodIds,
+            boolean eventListenersChanged
+    ) {
+        for (IndexedMethod method : entry.baseMethods()) {
+            List<OutgoingCall> calls = previousResolvedCalls.getOrDefault(method.id(), List.of());
+            for (OutgoingCall call : calls) {
+                if (call.resolutionKind() == ResolutionKind.UNRESOLVED) {
+                    return true;
+                }
+                if (eventListenersChanged && "publishEvent".equals(call.methodName())) {
+                    return true;
+                }
+                if (call.targetMethodId() != null) {
+                    if (changedMethodIds.contains(call.targetMethodId())
+                            || referencesAnyType(call.targetMethodId(), changedTypeFqns)) {
+                        return true;
+                    }
+                }
+                for (ResolvedTarget target : call.resolvedTargets()) {
+                    if (changedMethodIds.contains(target.methodId())
+                            || referencesAnyType(target.methodId(), changedTypeFqns)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean referencesAnyType(String methodId, Set<String> typeFqns) {
+        int hashIdx = methodId.indexOf('#');
+        if (hashIdx <= 0) {
+            return false;
+        }
+        String typeFqn = methodId.substring(0, hashIdx);
+        return typeFqns.contains(typeFqn);
     }
 
     private TypeHierarchyIndex buildTypeHierarchy(
@@ -407,7 +730,12 @@ public class JavaProjectIndexer {
         }
 
         String httpRoute = extractHttpRoute(typeContext.typeDecl(), typeAnnotations, methodDecl);
-        EntryPointKind entryPointKind = determineEntryPointKind(httpRoute, methodDecl, methodAnnotations);
+        boolean isInboundController = typeAnnotations.stream().anyMatch(CONTROLLER_ANNOTATIONS::contains);
+        EntryPointKind entryPointKind = determineEntryPointKind(
+                isInboundController ? httpRoute : null,
+                methodDecl,
+                methodAnnotations
+        );
         boolean isEntryPoint = entryPointKind != EntryPointKind.NONE;
         List<String> effectBadges = extractEffectBadges(typeContext.typeDecl(), methodDecl);
 
@@ -1039,15 +1367,18 @@ public class JavaProjectIndexer {
     }
 
     private EntryPointKind determineEntryPointKind(
-            String httpRoute,
+            String inboundHttpRoute,
             MethodDeclaration methodDecl,
             List<String> methodAnnotations
     ) {
-        if (httpRoute != null) {
+        if (inboundHttpRoute != null) {
             return EntryPointKind.HTTP;
         }
         if (isMainMethod(methodDecl)) {
             return EntryPointKind.MAIN;
+        }
+        if (methodAnnotations.stream().anyMatch(TEST_ANNOTATIONS::contains)) {
+            return EntryPointKind.TEST;
         }
         if (methodAnnotations.stream().anyMatch(EVENT_LISTENER_ANNOTATIONS::contains)) {
             return EntryPointKind.EVENT;
@@ -1077,6 +1408,15 @@ public class JavaProjectIndexer {
             badges.add(isTransactionalReadOnly(txAnn.get()) ? "@Transactional(readOnly)" : "@Transactional");
         }
 
+        // Class-level @FeignClient badge
+        Optional<AnnotationExpr> feignAnn = findAnnotation(declaringType.getAnnotations(), "FeignClient");
+        if (feignAnn.isPresent()) {
+            String clientName = extractAnnotationStringAttr(feignAnn.get(), "name", "value");
+            badges.add(clientName != null && !clientName.isBlank()
+                    ? "@FeignClient(" + clientName + ")"
+                    : "@FeignClient");
+        }
+
         for (AnnotationExpr ann : methodDecl.getAnnotations()) {
             String name = ann.getName().getIdentifier();
             switch (name) {
@@ -1094,18 +1434,149 @@ public class JavaProjectIndexer {
                 case "ApplicationModuleListener" -> badges.add("@ModuleListener");
                 case "KafkaListener" -> badges.add("@KafkaListener");
                 case "RabbitListener" -> badges.add("@RabbitListener");
+                case "Query" -> badges.add(isNativeQuery(ann) ? "@Query(native)" : "@Query");
+                case "Modifying" -> badges.add("@Modifying");
+                case "HttpExchange", "GetExchange", "PostExchange", "PutExchange", "DeleteExchange", "PatchExchange" ->
+                        badges.add("@HttpExchange");
+                case "Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate" ->
+                        badges.add("@Test");
                 default -> {
                     // Ignore other annotations
                 }
             }
         }
 
-        // Also inherit class-level @Async if not already present
+        // Also inherit class-level @Async or @HttpExchange if present
         if (findAnnotation(declaringType.getAnnotations(), "Async").isPresent()) {
             badges.add("@Async");
         }
+        if (findAnnotation(declaringType.getAnnotations(), "HttpExchange").isPresent()) {
+            badges.add("@HttpExchange");
+        }
+
+        // Detect outbound imperative HTTP clients (RestClient, WebClient, RestTemplate) in method body
+        detectOutboundHttpClientBadges(declaringType, methodDecl, badges);
 
         return List.copyOf(badges);
+    }
+
+    private boolean isNativeQuery(AnnotationExpr annotation) {
+        if (annotation instanceof NormalAnnotationExpr normal) {
+            for (MemberValuePair pair : normal.getPairs()) {
+                if ("nativeQuery".equals(pair.getNameAsString())
+                        && pair.getValue() instanceof BooleanLiteralExpr boolExpr) {
+                    return boolExpr.getValue();
+                }
+            }
+        }
+        return false;
+    }
+
+    private String extractAnnotationStringAttr(AnnotationExpr annotation, String... keys) {
+        if (annotation instanceof SingleMemberAnnotationExpr single) {
+            return extractFirstString(single.getMemberValue()).orElse(null);
+        }
+        if (annotation instanceof NormalAnnotationExpr normal) {
+            for (String key : keys) {
+                for (MemberValuePair pair : normal.getPairs()) {
+                    if (key.equals(pair.getNameAsString())) {
+                        Optional<String> extracted = extractFirstString(pair.getValue());
+                        if (extracted.isPresent()) {
+                            return extracted.get();
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private void detectOutboundHttpClientBadges(
+            TypeDeclaration<?> declaringType,
+            MethodDeclaration methodDecl,
+            Set<String> badges
+    ) {
+        if (methodDecl.getBody().isEmpty()) {
+            return;
+        }
+        Node body = methodDecl.getBody().get();
+
+        // Collect identifiers typed as RestClient / WebClient / RestTemplate in fields, params, and local vars
+        Map<String, String> httpVarKinds = new LinkedHashMap<>();
+        for (var member : declaringType.getMembers()) {
+            if (member instanceof FieldDeclaration fieldDecl) {
+                for (VariableDeclarator varDecl : fieldDecl.getVariables()) {
+                    classifyHttpClientType(varDecl.getType().asString())
+                            .ifPresent(kind -> httpVarKinds.put(varDecl.getNameAsString(), kind));
+                }
+            }
+        }
+        for (Parameter param : methodDecl.getParameters()) {
+            classifyHttpClientType(param.getType().asString())
+                    .ifPresent(kind -> httpVarKinds.put(param.getNameAsString(), kind));
+        }
+        for (VariableDeclarator localVar : body.findAll(VariableDeclarator.class)) {
+            classifyHttpClientType(localVar.getType().asString())
+                    .ifPresent(kind -> httpVarKinds.put(localVar.getNameAsString(), kind));
+        }
+
+        for (ObjectCreationExpr creation : body.findAll(ObjectCreationExpr.class)) {
+            classifyHttpClientType(creation.getType().getNameAsString())
+                    .ifPresent(kind -> badges.add("HTTP:" + kind));
+        }
+
+        for (MethodCallExpr call : body.findAll(MethodCallExpr.class)) {
+            Optional<Expression> scopeOpt = call.getScope();
+            if (scopeOpt.isEmpty()) {
+                continue;
+            }
+            String scopeStr = scopeOpt.get().toString();
+            String rootIdent = extractRootIdentifier(scopeStr);
+            if ("RestClient".equals(rootIdent)) {
+                badges.add("HTTP:RestClient");
+            } else if ("WebClient".equals(rootIdent)) {
+                badges.add("HTTP:WebClient");
+            } else if ("RestTemplate".equals(rootIdent)) {
+                badges.add("HTTP:RestTemplate");
+            } else if (rootIdent != null && httpVarKinds.containsKey(rootIdent)) {
+                badges.add("HTTP:" + httpVarKinds.get(rootIdent));
+            }
+        }
+    }
+
+    private Optional<String> classifyHttpClientType(String rawTypeName) {
+        if (rawTypeName == null || rawTypeName.isBlank()) {
+            return Optional.empty();
+        }
+        String simple = rawTypeName.contains(".")
+                ? rawTypeName.substring(rawTypeName.lastIndexOf('.') + 1)
+                : rawTypeName;
+        int genericIdx = simple.indexOf('<');
+        if (genericIdx > 0) {
+            simple = simple.substring(0, genericIdx);
+        }
+        if ("RestClient".equals(simple)) {
+            return Optional.of("RestClient");
+        }
+        if ("WebClient".equals(simple)) {
+            return Optional.of("WebClient");
+        }
+        if ("RestTemplate".equals(simple)) {
+            return Optional.of("RestTemplate");
+        }
+        return Optional.empty();
+    }
+
+    private String extractRootIdentifier(String scopeExpr) {
+        if (scopeExpr == null || scopeExpr.isBlank()) {
+            return null;
+        }
+        String cleaned = scopeExpr.startsWith("this.") ? scopeExpr.substring(5) : scopeExpr;
+        int end = 0;
+        while (end < cleaned.length() && (Character.isJavaIdentifierPart(cleaned.charAt(end)))) {
+            end++;
+        }
+        return end > 0 ? cleaned.substring(0, end) : null;
     }
 
     private Optional<AnnotationExpr> findAnnotation(List<AnnotationExpr> annotations, String simpleName) {
@@ -1391,19 +1862,39 @@ public class JavaProjectIndexer {
             MethodDeclaration methodDecl
     ) {
         boolean isController = typeAnnotations.stream().anyMatch(CONTROLLER_ANNOTATIONS::contains);
-        if (!isController) {
+        boolean isFeignClient = typeAnnotations.contains("FeignClient");
+        boolean isHttpExchangeType = typeAnnotations.contains("HttpExchange")
+                || methodDecl.getAnnotations().stream()
+                        .anyMatch(a -> HTTP_EXCHANGE_METHODS.containsKey(a.getName().getIdentifier()));
+
+        if (!isController && !isFeignClient && !isHttpExchangeType) {
             return null;
         }
 
         String basePath = declaringType.getAnnotations().stream()
-                .filter(a -> "RequestMapping".equals(a.getName().getIdentifier()))
+                .filter(a -> {
+                    String n = a.getName().getIdentifier();
+                    return "RequestMapping".equals(n) || "HttpExchange".equals(n);
+                })
                 .findFirst()
                 .map(this::extractMappingPath)
                 .orElse("");
 
+        if (basePath.isEmpty() && isFeignClient) {
+            basePath = findAnnotation(declaringType.getAnnotations(), "FeignClient")
+                    .map(a -> extractAnnotationStringAttr(a, "path"))
+                    .orElse("");
+            if (basePath == null) {
+                basePath = "";
+            }
+        }
+
         for (AnnotationExpr annotation : methodDecl.getAnnotations()) {
             String annName = annotation.getName().getIdentifier();
             String httpMethod = MAPPING_HTTP_METHODS.get(annName);
+            if (httpMethod == null) {
+                httpMethod = HTTP_EXCHANGE_METHODS.get(annName);
+            }
             if (httpMethod != null) {
                 String methodPath = extractMappingPath(annotation);
                 String combined = joinHttpPaths(basePath, methodPath);
@@ -1421,7 +1912,7 @@ public class JavaProjectIndexer {
         if (annotation instanceof NormalAnnotationExpr normal) {
             for (MemberValuePair pair : normal.getPairs()) {
                 String key = pair.getNameAsString();
-                if ("value".equals(key) || "path".equals(key)) {
+                if ("value".equals(key) || "path".equals(key) || "url".equals(key)) {
                     Optional<String> extracted = extractFirstString(pair.getValue());
                     if (extracted.isPresent()) {
                         return extracted.get();
@@ -1466,6 +1957,36 @@ public class JavaProjectIndexer {
     private String toNormalizedRelativePath(Path base, Path target) {
         String rel = base.relativize(target).toString().replace('\\', '/');
         return rel.isEmpty() ? "." : rel;
+    }
+
+    public record IndexedProjectSession(
+            ProjectIndex index,
+            Path projectPath,
+            List<Path> sourceRoots,
+            boolean includeTests,
+            Map<String, ParsedFileEntry> filesByRelativePath,
+            Map<String, List<OutgoingCall>> resolvedCallsByMethodId
+    ) {
+    }
+
+    public record IncrementalUpdateResult(
+            IndexedProjectSession session,
+            int reindexedFileCount,
+            boolean incremental
+    ) {
+    }
+
+    public record ParsedFileEntry(
+            String relativeFilePath,
+            boolean parsedOk,
+            List<String> typeFqns,
+            List<IndexedType> baseTypes,
+            List<FallbackCallResolver.TypeContext> typeContexts,
+            List<IndexedMethod> baseMethods,
+            Set<String> abstractMethodIds,
+            List<ParsedCallable> parsedCallables,
+            List<String> parseWarnings
+    ) {
     }
 
     private record ParsedCallable(

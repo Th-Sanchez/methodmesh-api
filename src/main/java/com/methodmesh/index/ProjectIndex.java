@@ -20,6 +20,7 @@ public class ProjectIndex {
     private final List<IndexedMethod> entryPoints;
     private final int parsedFileCount;
     private final List<String> parseWarnings;
+    private final boolean includeTests;
 
     public ProjectIndex(
             String projectName,
@@ -32,6 +33,34 @@ public class ProjectIndex {
             TypeHierarchyIndex typeHierarchy,
             int parsedFileCount,
             List<String> parseWarnings
+    ) {
+        this(
+                projectName,
+                projectPath,
+                sourceRoots,
+                indexedAt,
+                typesByFqn,
+                methodsById,
+                methodsByTypeFqn,
+                typeHierarchy,
+                parsedFileCount,
+                parseWarnings,
+                false
+        );
+    }
+
+    public ProjectIndex(
+            String projectName,
+            String projectPath,
+            List<String> sourceRoots,
+            Instant indexedAt,
+            Map<String, IndexedType> typesByFqn,
+            Map<String, IndexedMethod> methodsById,
+            Map<String, List<IndexedMethod>> methodsByTypeFqn,
+            TypeHierarchyIndex typeHierarchy,
+            int parsedFileCount,
+            List<String> parseWarnings,
+            boolean includeTests
     ) {
         this.projectName = projectName;
         this.projectPath = projectPath;
@@ -46,6 +75,7 @@ public class ProjectIndex {
                 .toList();
         this.parsedFileCount = parsedFileCount;
         this.parseWarnings = List.copyOf(parseWarnings);
+        this.includeTests = includeTests;
     }
 
     public String getProjectName() {
@@ -90,6 +120,10 @@ public class ProjectIndex {
 
     public List<String> getParseWarnings() {
         return parseWarnings;
+    }
+
+    public boolean isIncludeTests() {
+        return includeTests;
     }
 
     public Optional<IndexedType> findTypeByFqn(String fqn) {

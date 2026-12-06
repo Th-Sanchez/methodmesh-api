@@ -9,9 +9,10 @@ Backend local de análise estática Java para o **MethodMesh** (Java Spatial Cod
 - Detecção de pontos de entrada categorizados (`HTTP`, `MAIN`, `EVENT`, `SCHEDULED`, `KAFKA`, `RABBIT`).
 - Resolução polimórfica de interfaces/classes abstratas (`DIRECT`, `INTERFACE_SINGLE_IMPL`, `INTERFACE_MULTI_IMPL`, `INTERFACE_NO_IMPL`) e eventos Spring (`publishEvent` → `@EventListener` / `@TransactionalEventListener` / `@ApplicationModuleListener`).
 - Fallback resiliente para **Lombok** (`@Data`, `@Getter`, `@RequiredArgsConstructor`), getters encadeados, `MethodReferenceExpr` e dependências externas ausentes.
-- Extração de badges de efeitos colaterais (`@Transactional`, `@Async`, `@Cache*`, `@PreAuthorize`, `@Retryable`), campos da classe, tipos referenciados e inspeção de tipos (`GET /api/types`).
+- Extração de badges de efeitos colaterais (`@Transactional`, `@Async`, `@Cache*`, `@PreAuthorize`, `@Retryable`, `@Query`, `@Modifying`, `@FeignClient`, `@HttpExchange`, `HTTP:RestClient`/`WebClient`/`RestTemplate`, `@Test`), campos da classe, tipos referenciados e inspeção de tipos (`GET /api/types`).
 - Auto-expansão em BFS (`GET /api/methods/expand`), Path Finder A→B (`GET /api/methods/paths`), resolução de stacktraces Java (`POST /api/project/stacktrace`) e Git Diff espacial (`GET /api/project/git/diff`).
-- File Watcher com `WatchService` + SSE (`GET /api/project/events`) para live reload automático ao salvar `.java`.
+- File Watcher com `WatchService` + **reindexação incremental real** + SSE (`GET /api/project/events`) para live reload automático ao salvar `.java`.
+- Suporte opcional a `src/test/java` (`includeTests`) e fluxos versionados no repositório (`.methodmesh/flows/`).
 - Modo executável único (`methodmesh-standalone.jar`) servindo o frontend embutido e carregando automaticamente o projeto via CLI (`methodmesh .`).
 
 ## Pré-requisitos
@@ -53,10 +54,14 @@ Gera um único JAR executável contendo backend + frontend embutido:
 | Método | Rota | Descrição |
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Status da API |
-| `POST` | `/api/project/load` | Carrega e indexa um projeto Java (`{ "projectPath": "..." }`) |
+| `POST` | `/api/project/load` | Carrega e indexa um projeto Java (`{ "projectPath": "...", "includeTests": false }`) |
 | `GET` | `/api/project/status` | Retorna status e estatísticas do projeto carregado |
-| `POST` | `/api/project/reload` | Reindexa o projeto atual do disco |
-| `GET` | `/api/project/events` | Stream SSE de live reload quando arquivos `.java` mudam |
+| `POST` | `/api/project/reload?includeTests=` | Reindexa o projeto atual do disco (opcionalmente alternando `src/test/java`) |
+| `GET` | `/api/project/events` | Stream SSE de live reload incremental quando arquivos `.java` mudam |
+| `GET` | `/api/project/flows` | Lista fluxos versionados em `.methodmesh/flows/` do projeto |
+| `GET` | `/api/project/flows/{id}` | Lê o conteúdo JSON de um fluxo versionado |
+| `POST` | `/api/project/flows` | Salva um fluxo `.methodmesh.json` em `.methodmesh/flows/` |
+| `DELETE` | `/api/project/flows/{id}` | Remove um fluxo de `.methodmesh/flows/` |
 | `GET` | `/api/project/methods?q=&onlyEntryPoints=&limit=` | Busca filtrada de métodos e pontos de entrada |
 | `POST` | `/api/project/stacktrace` | Mapeia uma stacktrace Java em cadeia de execução no projeto |
 | `GET` | `/api/project/git/refs` | Lista branch atual e refs sugeridas para comparação Git |

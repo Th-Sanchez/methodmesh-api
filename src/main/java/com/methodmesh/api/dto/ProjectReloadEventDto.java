@@ -8,6 +8,8 @@ public record ProjectReloadEventDto(
         String projectPath,
         Instant indexedAt,
         ProjectStatsDto stats,
-        List<String> changedFiles
+        List<String> changedFiles,
+        boolean incremental,
+        int reindexedFileCount
 ) {
 }

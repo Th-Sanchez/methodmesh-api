@@ -17,6 +17,7 @@ import org.springframework.stereotype.Component;
 public class SourceRootDiscoverer {
 
     private static final Path STANDARD_JAVA_SOURCE_SUFFIX = Path.of("src", "main", "java");
+    private static final Path STANDARD_JAVA_TEST_SUFFIX = Path.of("src", "test", "java");
 
     private static final Set<String> IGNORED_DIRECTORIES = Set.of(
             ".git",
@@ -33,6 +34,10 @@ public class SourceRootDiscoverer {
     );
 
     public List<Path> discover(Path rawProjectPath) {
+        return discover(rawProjectPath, false);
+    }
+
+    public List<Path> discover(Path rawProjectPath, boolean includeTests) {
         if (rawProjectPath == null) {
             throw new IllegalArgumentException("Project path must not be null");
         }
@@ -45,7 +50,8 @@ public class SourceRootDiscoverer {
             throw new IllegalArgumentException("Project path is not a directory: " + projectPath);
         }
 
-        if (projectPath.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)) {
+        if (projectPath.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)
+                || (includeTests && projectPath.endsWith(STANDARD_JAVA_TEST_SUFFIX))) {
             return List.of(projectPath);
         }
 
@@ -61,7 +67,8 @@ public class SourceRootDiscoverer {
                         }
                     }
 
-                    if (dir.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)) {
+                    if (dir.endsWith(STANDARD_JAVA_SOURCE_SUFFIX)
+                            || (includeTests && dir.endsWith(STANDARD_JAVA_TEST_SUFFIX))) {
                         discovered.add(dir);
                         return FileVisitResult.SKIP_SUBTREE;
                     }

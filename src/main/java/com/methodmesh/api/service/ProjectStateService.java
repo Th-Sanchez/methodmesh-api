@@ -13,6 +13,8 @@ import com.methodmesh.api.dto.ProjectLoadResponse;
 import com.methodmesh.api.dto.ProjectReloadEventDto;
 import com.methodmesh.api.dto.ProjectStatsDto;
 import com.methodmesh.api.dto.ProjectStatusResponse;
+import com.methodmesh.api.dto.RepoFlowDetailDto;
+import com.methodmesh.api.dto.RepoFlowSummaryDto;
 import com.methodmesh.api.dto.StacktraceResolveResponse;
 import com.methodmesh.api.dto.TypeDetailResponse;
 import com.methodmesh.api.error.MethodNotFoundException;
@@ -61,29 +63,42 @@ public class ProjectStateService {
     private final StacktraceResolver stacktraceResolver;
     private final ProjectFileWatcherService fileWatcherService;
     private final GitDiffService gitDiffService;
+    private final ProjectFlowsService projectFlowsService;
+    private final Object indexUpdateLock = new Object();
     private final AtomicReference<LoadedProjectState> currentState = new AtomicReference<>();
 
     public ProjectStateService(
             JavaProjectIndexer indexer,
             StacktraceResolver stacktraceResolver,
             ProjectFileWatcherService fileWatcherService,
-            GitDiffService gitDiffService
+            GitDiffService gitDiffService,
+            ProjectFlowsService projectFlowsService
     ) {
         this.indexer = indexer;
         this.stacktraceResolver = stacktraceResolver;
         this.fileWatcherService = fileWatcherService;
         this.gitDiffService = gitDiffService;
+        this.projectFlowsService = projectFlowsService;
     }
 
     public ProjectLoadResponse loadProject(String rawProjectPath) {
+        return loadProject(rawProjectPath, false);
+    }
+
+    public ProjectLoadResponse loadProject(String rawProjectPath, boolean includeTests) {
         if (rawProjectPath == null || rawProjectPath.isBlank()) {
             throw new IllegalArgumentException("projectPath must not be blank");
         }
 
         Path projectRoot = Path.of(rawProjectPath.trim()).toAbsolutePath().normalize();
-        ProjectIndex index = indexer.indexProject(projectRoot);
-        Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(index);
-        currentState.set(new LoadedProjectState(index, incomingCallers));
+        JavaProjectIndexer.IndexedProjectSession session;
+        ProjectIndex index;
+        synchronized (indexUpdateLock) {
+            session = indexer.indexProjectSession(projectRoot, includeTests);
+            index = session.index();
+            Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(index);
+            currentState.set(new LoadedProjectState(session, index, incomingCallers));
+        }
 
         fileWatcherService.watch(projectRoot, index.getSourceRoots(), this::handleWatchedFilesChanged);
 
@@ -91,8 +106,15 @@ public class ProjectStateService {
     }
 
     public ProjectLoadResponse reloadProject() {
+        return reloadProject(null);
+    }
+
+    public ProjectLoadResponse reloadProject(Boolean includeTestsOverride) {
         LoadedProjectState state = requireState();
-        return loadProject(state.index().getProjectPath());
+        boolean includeTests = includeTestsOverride != null
+                ? includeTestsOverride
+                : state.index().isIncludeTests();
+        return loadProject(state.index().getProjectPath(), includeTests);
     }
 
     public SseEmitter subscribeEvents() {
@@ -100,21 +122,34 @@ public class ProjectStateService {
     }
 
     private void handleWatchedFilesChanged(List<String> changedFiles) {
-        LoadedProjectState existing = currentState.get();
-        if (existing == null) {
-            return;
+        ProjectIndex updatedIndex;
+        boolean incremental;
+        int reindexedFileCount;
+
+        synchronized (indexUpdateLock) {
+            LoadedProjectState existing = currentState.get();
+            if (existing == null) {
+                return;
+            }
+            JavaProjectIndexer.IncrementalUpdateResult updateResult =
+                    indexer.updateFiles(existing.session(), changedFiles);
+            JavaProjectIndexer.IndexedProjectSession updatedSession = updateResult.session();
+            updatedIndex = updatedSession.index();
+            incremental = updateResult.incremental();
+            reindexedFileCount = updateResult.reindexedFileCount();
+
+            Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(updatedIndex);
+            currentState.set(new LoadedProjectState(updatedSession, updatedIndex, incomingCallers));
         }
-        String projectPath = existing.index().getProjectPath();
-        ProjectIndex updatedIndex = indexer.indexProject(Path.of(projectPath));
-        Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(updatedIndex);
-        currentState.set(new LoadedProjectState(updatedIndex, incomingCallers));
 
         fileWatcherService.broadcastReload(new ProjectReloadEventDto(
                 updatedIndex.getProjectName(),
                 updatedIndex.getProjectPath(),
                 updatedIndex.getIndexedAt(),
                 toStats(updatedIndex),
-                changedFiles
+                changedFiles,
+                incremental,
+                reindexedFileCount
         ));
     }
 
@@ -130,8 +165,29 @@ public class ProjectStateService {
                 index.getProjectPath(),
                 index.getSourceRoots(),
                 index.getIndexedAt(),
-                toStats(index)
+                toStats(index),
+                index.isIncludeTests()
         );
+    }
+
+    public List<RepoFlowSummaryDto> listRepoFlows() {
+        Path projectRoot = Path.of(requireState().index().getProjectPath());
+        return projectFlowsService.listFlows(projectRoot);
+    }
+
+    public RepoFlowDetailDto getRepoFlow(String flowId) {
+        Path projectRoot = Path.of(requireState().index().getProjectPath());
+        return projectFlowsService.getFlow(projectRoot, flowId);
+    }
+
+    public RepoFlowDetailDto saveRepoFlow(String name, String content) {
+        Path projectRoot = Path.of(requireState().index().getProjectPath());
+        return projectFlowsService.saveFlow(projectRoot, name, content);
+    }
+
+    public void deleteRepoFlow(String flowId) {
+        Path projectRoot = Path.of(requireState().index().getProjectPath());
+        projectFlowsService.deleteFlow(projectRoot, flowId);
     }
 
     public MethodSearchResponse searchMethods(String query, boolean onlyEntryPoints, Integer requestedLimit) {
@@ -580,7 +636,8 @@ public class ProjectStateService {
                 index.getIndexedAt(),
                 toStats(index),
                 entryPoints,
-                index.getParseWarnings()
+                index.getParseWarnings(),
+                index.isIncludeTests()
         );
     }
 
@@ -666,6 +723,7 @@ public class ProjectStateService {
     }
 
     private record LoadedProjectState(
+            JavaProjectIndexer.IndexedProjectSession session,
             ProjectIndex index,
             Map<String, List<IndexedMethod>> incomingCallersByMethodId
     ) {
