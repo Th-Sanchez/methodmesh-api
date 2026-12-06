@@ -105,15 +105,30 @@ public class ProjectStateService {
     }
 
     public ProjectLoadResponse loadProject(String rawProjectPath, boolean includeTests) {
+        return loadProject(rawProjectPath, includeTests, List.of());
+    }
+
+    public ProjectLoadResponse loadProject(
+            String rawProjectPath,
+            boolean includeTests,
+            List<String> rawAdditionalProjectPaths
+    ) {
         if (rawProjectPath == null || rawProjectPath.isBlank()) {
             throw new IllegalArgumentException("projectPath must not be blank");
         }
 
         Path projectRoot = Path.of(rawProjectPath.trim()).toAbsolutePath().normalize();
+        List<Path> additionalRoots = rawAdditionalProjectPaths == null
+                ? List.of()
+                : rawAdditionalProjectPaths.stream()
+                        .filter(p -> p != null && !p.isBlank())
+                        .map(p -> Path.of(p.trim()).toAbsolutePath().normalize())
+                        .toList();
+
         JavaProjectIndexer.IndexedProjectSession session;
         ProjectIndex index;
         synchronized (indexUpdateLock) {
-            session = indexer.indexProjectSession(projectRoot, includeTests);
+            session = indexer.indexProjectSession(projectRoot, includeTests, additionalRoots);
             index = session.index();
             Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(index);
             ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics = diagnosticsService.analyze(index);
@@ -134,7 +149,11 @@ public class ProjectStateService {
         boolean includeTests = includeTestsOverride != null
                 ? includeTestsOverride
                 : state.index().isIncludeTests();
-        return loadProject(state.index().getProjectPath(), includeTests);
+        return loadProject(
+                state.index().getProjectPath(),
+                includeTests,
+                state.index().getAdditionalProjectPaths()
+        );
     }
 
     public SseEmitter subscribeEvents() {
@@ -187,7 +206,8 @@ public class ProjectStateService {
                 index.getSourceRoots(),
                 index.getIndexedAt(),
                 toStats(index),
-                index.isIncludeTests()
+                index.isIncludeTests(),
+                index.getAdditionalProjectPaths()
         );
     }
 
@@ -292,10 +312,11 @@ public class ProjectStateService {
                             || call.resolvedTargets().stream().anyMatch(rt -> rt.methodId().equals(current.method().id()));
                     if (pointsToCurrent) {
                         boolean isAsyncEvent = call.resolutionKind() == ResolutionKind.EVENT_LISTENER;
+                        boolean isCrossService = call.resolutionKind() == ResolutionKind.CROSS_SERVICE;
                         String edgeKey = caller.id() + "::" + call.relativeLine() + "::" + current.method().id();
                         edgeMap.putIfAbsent(
                                 edgeKey,
-                                new ExpandedEdgeDto(caller.id(), call.relativeLine(), current.method().id(), isAsyncEvent)
+                                new ExpandedEdgeDto(caller.id(), call.relativeLine(), current.method().id(), isAsyncEvent, isCrossService)
                         );
                         matchedCall = true;
                     }
@@ -466,7 +487,8 @@ public class ProjectStateService {
                     String edgeKey = sourceMethod.id() + "::" + call.relativeLine() + "::" + targetId;
                     if (seenEdgeKeys.add(edgeKey)) {
                         boolean isAsyncEvent = call.resolutionKind() == ResolutionKind.EVENT_LISTENER;
-                        edges.add(new ExpandedEdgeDto(sourceMethod.id(), call.relativeLine(), targetId, isAsyncEvent));
+                        boolean isCrossService = call.resolutionKind() == ResolutionKind.CROSS_SERVICE;
+                        edges.add(new ExpandedEdgeDto(sourceMethod.id(), call.relativeLine(), targetId, isAsyncEvent, isCrossService));
                     }
                 }
             }
@@ -615,7 +637,8 @@ public class ProjectStateService {
                                     sourceId,
                                     call.relativeLine(),
                                     targetId,
-                                    call.resolutionKind() == ResolutionKind.EVENT_LISTENER
+                                    call.resolutionKind() == ResolutionKind.EVENT_LISTENER,
+                                    call.resolutionKind() == ResolutionKind.CROSS_SERVICE
                             ));
                         }
                     }
@@ -777,7 +800,8 @@ public class ProjectStateService {
                 toStats(index),
                 entryPoints,
                 index.getParseWarnings(),
-                index.isIncludeTests()
+                index.isIncludeTests(),
+                index.getAdditionalProjectPaths()
         );
     }
 

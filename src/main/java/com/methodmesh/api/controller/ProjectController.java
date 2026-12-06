@@ -43,7 +43,10 @@ public class ProjectController {
     public ProjectLoadResponse loadProject(@RequestBody LoadProjectRequest request) {
         String projectPath = request != null ? request.projectPath() : null;
         boolean includeTests = request != null && request.resolvedIncludeTests();
-        return projectStateService.loadProject(projectPath, includeTests);
+        List<String> additionalProjectPaths = request != null
+                ? request.resolvedAdditionalProjectPaths()
+                : List.of();
+        return projectStateService.loadProject(projectPath, includeTests, additionalProjectPaths);
     }
 
     @GetMapping("/status")

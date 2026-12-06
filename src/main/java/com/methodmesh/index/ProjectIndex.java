@@ -21,6 +21,7 @@ public class ProjectIndex {
     private final int parsedFileCount;
     private final List<String> parseWarnings;
     private final boolean includeTests;
+    private final List<String> additionalProjectPaths;
 
     public ProjectIndex(
             String projectName,
@@ -62,6 +63,36 @@ public class ProjectIndex {
             List<String> parseWarnings,
             boolean includeTests
     ) {
+        this(
+                projectName,
+                projectPath,
+                sourceRoots,
+                indexedAt,
+                typesByFqn,
+                methodsById,
+                methodsByTypeFqn,
+                typeHierarchy,
+                parsedFileCount,
+                parseWarnings,
+                includeTests,
+                List.of()
+        );
+    }
+
+    public ProjectIndex(
+            String projectName,
+            String projectPath,
+            List<String> sourceRoots,
+            Instant indexedAt,
+            Map<String, IndexedType> typesByFqn,
+            Map<String, IndexedMethod> methodsById,
+            Map<String, List<IndexedMethod>> methodsByTypeFqn,
+            TypeHierarchyIndex typeHierarchy,
+            int parsedFileCount,
+            List<String> parseWarnings,
+            boolean includeTests,
+            List<String> additionalProjectPaths
+    ) {
         this.projectName = projectName;
         this.projectPath = projectPath;
         this.sourceRoots = List.copyOf(sourceRoots);
@@ -76,6 +107,7 @@ public class ProjectIndex {
         this.parsedFileCount = parsedFileCount;
         this.parseWarnings = List.copyOf(parseWarnings);
         this.includeTests = includeTests;
+        this.additionalProjectPaths = additionalProjectPaths == null ? List.of() : List.copyOf(additionalProjectPaths);
     }
 
     public String getProjectName() {
@@ -124,6 +156,10 @@ public class ProjectIndex {
 
     public boolean isIncludeTests() {
         return includeTests;
+    }
+
+    public List<String> getAdditionalProjectPaths() {
+        return additionalProjectPaths;
     }
 
     public Optional<IndexedType> findTypeByFqn(String fqn) {

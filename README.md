@@ -55,7 +55,7 @@ Gera um único JAR executável contendo backend + frontend embutido:
 | Método | Rota | Descrição |
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Status da API |
-| `POST` | `/api/project/load` | Carrega e indexa um projeto Java (`{ "projectPath": "...", "includeTests": false }`) |
+| `POST` | `/api/project/load` | Carrega e indexa um projeto Java/Kotlin (suporta `includeTests` e `additionalProjectPaths` para **Cross-Service Mesh** entre microsserviços) |
 | `GET` | `/api/project/status` | Retorna status e estatísticas do projeto carregado |
 | `POST` | `/api/project/reload?includeTests=` | Reindexa o projeto atual do disco (opcionalmente alternando `src/test/java`) |
 | `GET` | `/api/project/events` | Stream SSE de live reload incremental quando arquivos `.java` mudam |

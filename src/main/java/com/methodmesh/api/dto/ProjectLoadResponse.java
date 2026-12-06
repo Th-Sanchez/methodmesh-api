@@ -11,6 +11,7 @@ public record ProjectLoadResponse(
         ProjectStatsDto stats,
         List<MethodSummaryDto> entryPoints,
         List<String> warnings,
-        boolean includeTests
+        boolean includeTests,
+        List<String> additionalProjectPaths
 ) {
 }

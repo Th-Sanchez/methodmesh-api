@@ -114,17 +114,49 @@ public class JavaProjectIndexer {
     }
 
     public IndexedProjectSession indexProjectSession(Path rawProjectPath, boolean includeTests) {
-        Path projectPath = rawProjectPath.toAbsolutePath().normalize();
-        List<Path> sourceRoots = sourceRootDiscoverer.discover(projectPath, includeTests);
+        return indexProjectSession(rawProjectPath, includeTests, List.of());
+    }
 
-        if (sourceRoots.isEmpty()) {
+    public IndexedProjectSession indexProjectSession(
+            Path rawProjectPath,
+            boolean includeTests,
+            List<Path> rawAdditionalProjectPaths
+    ) {
+        Path projectPath = rawProjectPath.toAbsolutePath().normalize();
+        List<Path> primaryRoots = sourceRootDiscoverer.discover(projectPath, includeTests);
+
+        List<Path> normalizedAdditionalPaths = new ArrayList<>();
+        Map<Path, List<Path>> extraRootsByProject = new LinkedHashMap<>();
+        List<Path> allSourceRoots = new ArrayList<>(primaryRoots);
+
+        if (rawAdditionalProjectPaths != null) {
+            for (Path rawExtra : rawAdditionalProjectPaths) {
+                if (rawExtra == null) {
+                    continue;
+                }
+                Path extraPath = rawExtra.toAbsolutePath().normalize();
+                if (extraPath.equals(projectPath) || normalizedAdditionalPaths.contains(extraPath)) {
+                    continue;
+                }
+                List<Path> extraRoots = sourceRootDiscoverer.discover(extraPath, includeTests);
+                if (!extraRoots.isEmpty()) {
+                    normalizedAdditionalPaths.add(extraPath);
+                    extraRootsByProject.put(extraPath, extraRoots);
+                    allSourceRoots.addAll(extraRoots);
+                }
+            }
+        }
+
+        if (allSourceRoots.isEmpty()) {
             throw new IllegalArgumentException("No Java source roots found under: " + projectPath);
         }
 
-        JavaParser javaParser = buildJavaParser(sourceRoots);
+        JavaParser javaParser = buildJavaParser(allSourceRoots);
         Map<String, ParsedFileEntry> filesByRelativePath = new LinkedHashMap<>();
+        List<String> displaySourceRoots = new ArrayList<>();
 
-        for (Path sourceRoot : sourceRoots) {
+        for (Path sourceRoot : primaryRoots) {
+            displaySourceRoots.add(toNormalizedRelativePath(projectPath, sourceRoot));
             for (Path javaFile : collectJavaFiles(sourceRoot)) {
                 String relativeFilePath = toNormalizedRelativePath(projectPath, javaFile);
                 ParsedFileEntry entry = parseSingleFile(projectPath, javaFile, relativeFilePath, javaParser);
@@ -132,9 +164,26 @@ public class JavaProjectIndexer {
             }
         }
 
+        for (Map.Entry<Path, List<Path>> extraEntry : extraRootsByProject.entrySet()) {
+            Path extraProjectPath = extraEntry.getKey();
+            String servicePrefix = extraProjectPath.getFileName() != null
+                    ? extraProjectPath.getFileName().toString()
+                    : "service";
+            for (Path sourceRoot : extraEntry.getValue()) {
+                displaySourceRoots.add(servicePrefix + "/" + toNormalizedRelativePath(extraProjectPath, sourceRoot));
+                for (Path javaFile : collectJavaFiles(sourceRoot)) {
+                    String relativeFilePath = servicePrefix + "/" + toNormalizedRelativePath(extraProjectPath, javaFile);
+                    ParsedFileEntry entry = parseSingleFile(extraProjectPath, javaFile, relativeFilePath, javaParser);
+                    filesByRelativePath.put(relativeFilePath, entry);
+                }
+            }
+        }
+
         return assembleSession(
                 projectPath,
-                sourceRoots,
+                allSourceRoots,
+                displaySourceRoots,
+                normalizedAdditionalPaths,
                 includeTests,
                 filesByRelativePath,
                 Map.of(),
@@ -249,6 +298,8 @@ public class JavaProjectIndexer {
         IndexedProjectSession nextSession = assembleSession(
                 projectPath,
                 sourceRoots,
+                previousSession.index().getSourceRoots(),
+                previousSession.additionalProjectPaths(),
                 previousSession.includeTests(),
                 updatedFiles,
                 previousSession.resolvedCallsByMethodId(),
@@ -351,6 +402,8 @@ public class JavaProjectIndexer {
     private IndexedProjectSession assembleSession(
             Path projectPath,
             List<Path> sourceRoots,
+            List<String> relativeSourceRoots,
+            List<Path> additionalProjectPaths,
             boolean includeTests,
             Map<String, ParsedFileEntry> filesByRelativePath,
             Map<String, List<OutgoingCall>> previousResolvedCalls,
@@ -465,13 +518,19 @@ public class JavaProjectIndexer {
             }
         }
 
-        List<String> relativeSourceRoots = sourceRoots.stream()
-                .map(root -> toNormalizedRelativePath(projectPath, root))
-                .toList();
+        // Pass 3: Cross-Service Mesh linking (Feign/HttpExchange/RestClient HTTP routes + Kafka/Rabbit topics)
+        CrossServiceLinker.linkCrossServiceCalls(methodsById, methodsByTypeFqn);
 
         String projectName = projectPath.getFileName() != null
                 ? projectPath.getFileName().toString()
                 : projectPath.toString();
+        if (additionalProjectPaths != null && !additionalProjectPaths.isEmpty()) {
+            projectName = projectName + " (+" + additionalProjectPaths.size() + " mesh)";
+        }
+
+        List<String> additionalPathStrings = additionalProjectPaths == null
+                ? List.of()
+                : additionalProjectPaths.stream().map(Path::toString).toList();
 
         ProjectIndex index = new ProjectIndex(
                 projectName,
@@ -484,13 +543,15 @@ public class JavaProjectIndexer {
                 typeHierarchy,
                 parsedFileCount,
                 parseWarnings,
-                includeTests
+                includeTests,
+                additionalPathStrings
         );
 
         return new IndexedProjectSession(
                 index,
                 projectPath,
                 List.copyOf(sourceRoots),
+                additionalProjectPaths == null ? List.of() : List.copyOf(additionalProjectPaths),
                 includeTests,
                 Map.copyOf(filesByRelativePath),
                 Map.copyOf(nextResolvedCalls)
@@ -2082,6 +2143,7 @@ public class JavaProjectIndexer {
             ProjectIndex index,
             Path projectPath,
             List<Path> sourceRoots,
+            List<Path> additionalProjectPaths,
             boolean includeTests,
             Map<String, ParsedFileEntry> filesByRelativePath,
             Map<String, List<OutgoingCall>> resolvedCallsByMethodId

@@ -6,6 +6,7 @@ public enum ResolutionKind {
     INTERFACE_MULTI_IMPL,
     INTERFACE_NO_IMPL,
     EVENT_LISTENER,
+    CROSS_SERVICE,
     EXTERNAL,
     UNRESOLVED
 }

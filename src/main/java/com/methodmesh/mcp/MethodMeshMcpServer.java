@@ -106,10 +106,11 @@ public class MethodMeshMcpServer {
 
         tools.add(toolDef(
                 "load_project",
-                "Load and index a local Java/Kotlin/Spring project directory.",
+                "Load and index a local Java/Kotlin/Spring project directory (optionally with additional microservice repo paths for Cross-Service Mesh).",
                 Map.of(
-                        "projectPath", prop("string", "Absolute path to the project root directory"),
-                        "includeTests", prop("boolean", "Whether to also index src/test/java and src/test/kotlin (default false)")
+                        "projectPath", prop("string", "Absolute path to the primary project root directory"),
+                        "includeTests", prop("boolean", "Whether to also index src/test/java and src/test/kotlin (default false)"),
+                        "additionalProjectPaths", arrayProp("string", "Optional list of additional microservice repository paths to link via HTTP/Feign/Kafka/Rabbit")
                 ),
                 List.of("projectPath")
         ));
@@ -202,7 +203,8 @@ public class MethodMeshMcpServer {
             Object payload = switch (name) {
                 case "load_project" -> projectStateService.loadProject(
                         args.path("projectPath").asText(null),
-                        args.path("includeTests").asBoolean(false)
+                        args.path("includeTests").asBoolean(false),
+                        readStringList(args.get("additionalProjectPaths"))
                 );
                 case "search_methods" -> projectStateService.searchMethods(
                         args.hasNonNull("query") ? args.get("query").asText() : null,
