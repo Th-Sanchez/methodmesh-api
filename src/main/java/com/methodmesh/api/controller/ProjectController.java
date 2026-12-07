@@ -1,5 +1,6 @@
 package com.methodmesh.api.controller;
 
+import com.methodmesh.api.dto.ArchitectureMapResponse;
 import com.methodmesh.api.dto.GitDiffResponse;
 import com.methodmesh.api.dto.GitRefsResponse;
 import com.methodmesh.api.dto.LoadProjectRequest;
@@ -94,6 +95,13 @@ public class ProjectController {
     @GetMapping("/diagnostics")
     public ProjectDiagnosticsResponse getDiagnostics() {
         return projectStateService.getProjectDiagnostics();
+    }
+
+    @GetMapping("/architecture/map")
+    public ArchitectureMapResponse getArchitectureMap(
+            @RequestParam(name = "groupBy", required = false) String groupBy
+    ) {
+        return projectStateService.getArchitectureMap(groupBy);
     }
 
     @PostMapping("/telemetry/trace")

@@ -3,6 +3,7 @@ package com.methodmesh.api.service;
 import com.methodmesh.analyzer.JavaProjectIndexer;
 import com.methodmesh.api.dto.AiAnalyzeRequest;
 import com.methodmesh.api.dto.AiAnalyzeResponse;
+import com.methodmesh.api.dto.ArchitectureMapResponse;
 import com.methodmesh.api.dto.DataFlowResponse;
 import com.methodmesh.api.dto.ExpandedEdgeDto;
 import com.methodmesh.api.dto.GitDiffResponse;
@@ -74,6 +75,7 @@ public class ProjectStateService {
     private final DataFlowService dataFlowService;
     private final AiAssistantService aiAssistantService;
     private final ArchitectureDiagnosticsService diagnosticsService;
+    private final ArchitectureMapService architectureMapService;
     private final TelemetryTraceService telemetryTraceService;
     private final Object indexUpdateLock = new Object();
     private final AtomicReference<LoadedProjectState> currentState = new AtomicReference<>();
@@ -87,6 +89,7 @@ public class ProjectStateService {
             DataFlowService dataFlowService,
             AiAssistantService aiAssistantService,
             ArchitectureDiagnosticsService diagnosticsService,
+            ArchitectureMapService architectureMapService,
             TelemetryTraceService telemetryTraceService
     ) {
         this.indexer = indexer;
@@ -97,6 +100,7 @@ public class ProjectStateService {
         this.dataFlowService = dataFlowService;
         this.aiAssistantService = aiAssistantService;
         this.diagnosticsService = diagnosticsService;
+        this.architectureMapService = architectureMapService;
         this.telemetryTraceService = telemetryTraceService;
     }
 
@@ -249,6 +253,11 @@ public class ProjectStateService {
 
     public ProjectDiagnosticsResponse getProjectDiagnostics() {
         return requireState().diagnostics().projectSummary();
+    }
+
+    public ArchitectureMapResponse getArchitectureMap(String groupBy) {
+        LoadedProjectState state = requireState();
+        return architectureMapService.buildMap(state.index(), state.diagnostics(), groupBy);
     }
 
     public TelemetryTraceResponse analyzeTelemetryTrace(String rawJson) {
