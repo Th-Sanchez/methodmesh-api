@@ -6,9 +6,12 @@ import com.methodmesh.index.IndexedMethod;
 import com.methodmesh.index.OutgoingCall;
 import com.methodmesh.index.ProjectIndex;
 import com.methodmesh.index.ResolutionKind;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class JavaProjectIndexerTest {
 
@@ -104,5 +107,31 @@ class JavaProjectIndexerTest {
                     assertThat(call.isProjectCode()).isFalse();
                     assertThat(call.resolutionKind()).isEqualTo(ResolutionKind.EXTERNAL);
                 });
+    }
+
+    @Test
+    void shouldNotThrowNoClassDefFoundErrorWhenProjectReferencesSpringAutoconfigureOptionalDeps(@TempDir Path tempDir)
+            throws Exception {
+        Path pkg = tempDir.resolve("src/main/java/com/demo/config");
+        Files.createDirectories(pkg);
+        Files.writeString(pkg.resolve("FlywayConfig.java"), """
+                package com.demo.config;
+                import org.springframework.boot.autoconfigure.flyway.FlywayConfigurationCustomizer;
+
+                public class FlywayConfig {
+                    public FlywayConfigurationCustomizer customizer() {
+                        return configuration -> configuration.baselineOnMigrate(true);
+                    }
+
+                    public void apply(FlywayConfigurationCustomizer customizer) {
+                        customizer.customize(null);
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        ProjectIndex index = indexer.indexProject(tempDir);
+
+        assertThat(index.getParsedFileCount()).isEqualTo(1);
+        assertThat(index.findMethodById("com.demo.config.FlywayConfig#apply(FlywayConfigurationCustomizer)")).isPresent();
     }
 }

@@ -248,7 +248,7 @@ public final class FallbackCallResolver {
                 if (direct.isPresent()) {
                     return direct;
                 }
-            } catch (Exception ignored) {
+            } catch (Exception | LinkageError ignored) {
                 // Fall back to AST return type inference
             }
 

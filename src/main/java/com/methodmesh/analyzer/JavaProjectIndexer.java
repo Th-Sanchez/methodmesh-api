@@ -731,7 +731,9 @@ public class JavaProjectIndexer {
         for (Path sourceRoot : sourceRoots) {
             combined.add(new JavaParserTypeSolver(sourceRoot));
         }
-        combined.add(new ReflectionTypeSolver(false));
+        // jreOnly = true prevents leaking MethodMesh's own Spring Boot classpath (e.g. spring-boot-autoconfigure
+        // classes referencing optional dependencies like Flyway/Liquibase) which triggers NoClassDefFoundError.
+        combined.add(new ReflectionTypeSolver(true));
         return combined;
     }
 
@@ -1148,7 +1150,7 @@ public class JavaProjectIndexer {
                     ResolutionKind.EXTERNAL,
                     false
             );
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             // Resilient fallback when SymbolSolver fails (e.g. Lombok getters, @RequiredArgsConstructor, missing Spring Data JARs)
             Optional<IndexedMethod> fallbackMatched = FallbackCallResolver.resolveMethodCall(
                     callExpr,
@@ -1241,7 +1243,7 @@ public class JavaProjectIndexer {
                         ResolutionKind.EXTERNAL,
                         false
                 ));
-            } catch (Exception ignored) {
+            } catch (Exception | LinkageError ignored) {
                 // Fall back to AST-based method reference resolution
             }
         }
@@ -1325,7 +1327,7 @@ public class JavaProjectIndexer {
                     ResolutionKind.DIRECT,
                     true
             ));
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             // Fallback for constructors whose arguments use Lombok getters or external types
             Optional<String> typeFqn = TypeNameResolver.resolveProjectTypeFqn(
                     creationExpr.getType(),
@@ -1963,7 +1965,7 @@ public class JavaProjectIndexer {
                     eventTypeFqn = Optional.of(qName);
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception | LinkageError ignored) {
             // Fall back to AST/heuristic resolver
         }
 

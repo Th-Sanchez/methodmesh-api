@@ -23,7 +23,7 @@ public final class TypeNameResolver {
             if (typesByFqn.containsKey(resolvedFqn)) {
                 return Optional.of(resolvedFqn);
             }
-        } catch (Exception ignored) {
+        } catch (Exception | LinkageError ignored) {
             // Fall back to import/package lookup when external supertypes or Lombok break SymbolSolver
         }
         return resolveProjectTypeFqn(typeNode.getNameWithScope(), cu, typesByFqn);
