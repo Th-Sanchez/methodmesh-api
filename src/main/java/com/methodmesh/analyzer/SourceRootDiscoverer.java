@@ -40,6 +40,10 @@ public class SourceRootDiscoverer {
     }
 
     public List<Path> discover(Path rawProjectPath, boolean includeTests) {
+        return discover(rawProjectPath, includeTests, Set.of());
+    }
+
+    public List<Path> discover(Path rawProjectPath, boolean includeTests, Set<String> extraExcludeDirs) {
         if (rawProjectPath == null) {
             throw new IllegalArgumentException("Project path must not be null");
         }
@@ -51,6 +55,8 @@ public class SourceRootDiscoverer {
         if (!Files.isDirectory(projectPath)) {
             throw new IllegalArgumentException("Project path is not a directory: " + projectPath);
         }
+
+        Set<String> excludes = extraExcludeDirs == null ? Set.of() : extraExcludeDirs;
 
         if (isMatchingSourceRoot(projectPath, includeTests)) {
             return List.of(projectPath);
@@ -64,6 +70,9 @@ public class SourceRootDiscoverer {
                     if (!dir.equals(projectPath)) {
                         Path fileName = dir.getFileName();
                         if (fileName != null && IGNORED_DIRECTORIES.contains(fileName.toString())) {
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
+                        if (isExcludedDirectory(projectPath, dir, excludes)) {
                             return FileVisitResult.SKIP_SUBTREE;
                         }
                     }
@@ -90,7 +99,7 @@ public class SourceRootDiscoverer {
         }
 
         Path srcDir = projectPath.resolve("src");
-        if (Files.isDirectory(srcDir) && containsJavaFiles(srcDir)) {
+        if (Files.isDirectory(srcDir) && !isExcludedDirectory(projectPath, srcDir, excludes) && containsJavaFiles(srcDir)) {
             return List.of(srcDir);
         }
 
@@ -99,6 +108,28 @@ public class SourceRootDiscoverer {
         }
 
         return List.of();
+    }
+
+    static boolean isExcludedDirectory(Path root, Path dir, Set<String> extraExcludeDirs) {
+        if (extraExcludeDirs == null || extraExcludeDirs.isEmpty()) {
+            return false;
+        }
+        Path fileName = dir.getFileName();
+        String name = fileName != null ? fileName.toString() : "";
+        String relPath = root.relativize(dir).toString().replace('\\', '/');
+        for (String exclude : extraExcludeDirs) {
+            if (exclude == null || exclude.isBlank()) {
+                continue;
+            }
+            if (!exclude.contains("/")) {
+                if (name.equals(exclude)) {
+                    return true;
+                }
+            } else if (relPath.equals(exclude) || relPath.startsWith(exclude + "/") || relPath.endsWith("/" + exclude)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isMatchingSourceRoot(Path dir, boolean includeTests) {

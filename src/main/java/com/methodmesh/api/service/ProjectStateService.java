@@ -127,17 +127,18 @@ public class ProjectStateService {
 
         JavaProjectIndexer.IndexedProjectSession session;
         ProjectIndex index;
+        ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics;
         synchronized (indexUpdateLock) {
             session = indexer.indexProjectSession(projectRoot, includeTests, additionalRoots);
             index = session.index();
             Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(index);
-            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics = diagnosticsService.analyze(index);
+            diagnostics = diagnosticsService.analyze(index);
             currentState.set(new LoadedProjectState(session, index, incomingCallers, diagnostics));
         }
 
         fileWatcherService.watch(projectRoot, index.getSourceRoots(), this::handleWatchedFilesChanged);
 
-        return toLoadResponse(index);
+        return toLoadResponse(index, diagnostics);
     }
 
     public ProjectLoadResponse reloadProject() {
@@ -149,10 +150,14 @@ public class ProjectStateService {
         boolean includeTests = includeTestsOverride != null
                 ? includeTestsOverride
                 : state.index().isIncludeTests();
+        // If additional paths came from .methodmesh/config.json, pass empty so reload re-reads config.json
+        List<String> additionalPathsToUse = state.session().additionalPathsFromConfig()
+                ? List.of()
+                : state.index().getAdditionalProjectPaths();
         return loadProject(
                 state.index().getProjectPath(),
                 includeTests,
-                state.index().getAdditionalProjectPaths()
+                additionalPathsToUse
         );
     }
 
@@ -162,6 +167,7 @@ public class ProjectStateService {
 
     private void handleWatchedFilesChanged(List<String> changedFiles) {
         ProjectIndex updatedIndex;
+        ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics;
         boolean incremental;
         int reindexedFileCount;
 
@@ -178,7 +184,7 @@ public class ProjectStateService {
             reindexedFileCount = updateResult.reindexedFileCount();
 
             Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(updatedIndex);
-            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics = diagnosticsService.analyze(updatedIndex);
+            diagnostics = diagnosticsService.analyze(updatedIndex);
             currentState.set(new LoadedProjectState(updatedSession, updatedIndex, incomingCallers, diagnostics));
         }
 
@@ -186,7 +192,7 @@ public class ProjectStateService {
                 updatedIndex.getProjectName(),
                 updatedIndex.getProjectPath(),
                 updatedIndex.getIndexedAt(),
-                toStats(updatedIndex),
+                toStats(updatedIndex, diagnostics),
                 changedFiles,
                 incremental,
                 reindexedFileCount
@@ -205,7 +211,7 @@ public class ProjectStateService {
                 index.getProjectPath(),
                 index.getSourceRoots(),
                 index.getIndexedAt(),
-                toStats(index),
+                toStats(index, state.diagnostics()),
                 index.isIncludeTests(),
                 index.getAdditionalProjectPaths()
         );
@@ -786,7 +792,10 @@ public class ProjectStateService {
                 .orElseThrow(ProjectNotLoadedException::new);
     }
 
-    private ProjectLoadResponse toLoadResponse(ProjectIndex index) {
+    private ProjectLoadResponse toLoadResponse(
+            ProjectIndex index,
+            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics
+    ) {
         List<MethodSummaryDto> entryPoints = index.getEntryPoints().stream()
                 .sorted(Comparator.comparing(IndexedMethod::className).thenComparing(IndexedMethod::signature))
                 .map(MethodSummaryDto::from)
@@ -797,7 +806,7 @@ public class ProjectStateService {
                 index.getProjectPath(),
                 index.getSourceRoots(),
                 index.getIndexedAt(),
-                toStats(index),
+                toStats(index, diagnostics),
                 entryPoints,
                 index.getParseWarnings(),
                 index.isIncludeTests(),
@@ -805,13 +814,20 @@ public class ProjectStateService {
         );
     }
 
-    private ProjectStatsDto toStats(ProjectIndex index) {
+    private ProjectStatsDto toStats(
+            ProjectIndex index,
+            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics
+    ) {
+        int diagnosticWarningCount = diagnostics != null && diagnostics.projectSummary() != null
+                ? diagnostics.projectSummary().warningCount()
+                : 0;
         return new ProjectStatsDto(
                 index.getParsedFileCount(),
                 index.getTypesByFqn().size(),
                 index.getMethodsById().size(),
                 index.getEntryPoints().size(),
-                index.getParseWarnings().size()
+                index.getParseWarnings().size(),
+                diagnosticWarningCount
         );
     }
 

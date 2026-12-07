@@ -2,6 +2,7 @@ package com.methodmesh.api.service;
 
 import com.methodmesh.api.dto.MethodDiagnosticDto;
 import com.methodmesh.api.dto.ProjectDiagnosticsResponse;
+import com.methodmesh.index.EntryPointKind;
 import com.methodmesh.index.IndexedMethod;
 import com.methodmesh.index.IndexedType;
 import com.methodmesh.index.OutgoingCall;
@@ -109,10 +110,14 @@ public class ArchitectureDiagnosticsService {
                     }
 
                     // Rule 2: Calling an outbound HTTP client / Feign / HttpExchange synchronously from @Transactional
+                    // (also catches cross-service HTTP calls resolved directly to a remote HTTP controller)
+                    boolean isOutboundHttpTarget = hasOutboundHttpBadge(target)
+                            || (call.resolutionKind() == ResolutionKind.CROSS_SERVICE
+                                    && target.entryPointKind() == EntryPointKind.HTTP);
                     if (isTransactional
                             && call.resolutionKind() != ResolutionKind.EVENT_LISTENER
                             && !target.effectBadges().contains("@Async")
-                            && hasOutboundHttpBadge(target)) {
+                            && isOutboundHttpTarget) {
                         String key = call.relativeLine() + "::" + target.id();
                         if (reportedHttpCalls.add(key)) {
                             methodDiags.add(new MethodDiagnosticDto(

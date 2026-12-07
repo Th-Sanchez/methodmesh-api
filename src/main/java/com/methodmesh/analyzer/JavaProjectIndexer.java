@@ -58,6 +58,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -133,14 +134,23 @@ public class JavaProjectIndexer {
             List<Path> rawAdditionalProjectPaths
     ) {
         Path projectPath = rawProjectPath.toAbsolutePath().normalize();
-        List<Path> primaryRoots = sourceRootDiscoverer.discover(projectPath, includeTests);
+        ProjectConfig projectConfig = ProjectConfigLoader.load(projectPath);
+        List<String> configWarnings = new ArrayList<>(projectConfig.warnings());
+
+        List<Path> primaryRoots = sourceRootDiscoverer.discover(projectPath, includeTests, projectConfig.excludeDirs());
+
+        boolean hasExplicitAdditional = rawAdditionalProjectPaths != null && !rawAdditionalProjectPaths.isEmpty();
+        boolean additionalPathsFromConfig = !hasExplicitAdditional && !projectConfig.additionalProjectPaths().isEmpty();
+        List<Path> candidateAdditionalPaths = hasExplicitAdditional
+                ? rawAdditionalProjectPaths
+                : projectConfig.resolveAdditionalProjectPaths(projectPath);
 
         List<Path> normalizedAdditionalPaths = new ArrayList<>();
         Map<Path, List<Path>> extraRootsByProject = new LinkedHashMap<>();
         List<Path> allSourceRoots = new ArrayList<>(primaryRoots);
 
-        if (rawAdditionalProjectPaths != null) {
-            for (Path rawExtra : rawAdditionalProjectPaths) {
+        if (candidateAdditionalPaths != null) {
+            for (Path rawExtra : candidateAdditionalPaths) {
                 if (rawExtra == null) {
                     continue;
                 }
@@ -148,7 +158,11 @@ public class JavaProjectIndexer {
                 if (extraPath.equals(projectPath) || normalizedAdditionalPaths.contains(extraPath)) {
                     continue;
                 }
-                List<Path> extraRoots = sourceRootDiscoverer.discover(extraPath, includeTests);
+                if (additionalPathsFromConfig && !Files.isDirectory(extraPath)) {
+                    configWarnings.add("Configured additionalProjectPath not found in .methodmesh/config.json: " + extraPath);
+                    continue;
+                }
+                List<Path> extraRoots = sourceRootDiscoverer.discover(extraPath, includeTests, projectConfig.excludeDirs());
                 if (!extraRoots.isEmpty()) {
                     normalizedAdditionalPaths.add(extraPath);
                     extraRootsByProject.put(extraPath, extraRoots);
@@ -167,9 +181,9 @@ public class JavaProjectIndexer {
 
         for (Path sourceRoot : primaryRoots) {
             displaySourceRoots.add(toNormalizedRelativePath(projectPath, sourceRoot));
-            for (Path javaFile : collectJavaFiles(sourceRoot)) {
+            for (Path javaFile : collectJavaFiles(sourceRoot, projectConfig.excludeDirs())) {
                 String relativeFilePath = toNormalizedRelativePath(projectPath, javaFile);
-                ParsedFileEntry entry = parseSingleFile(projectPath, javaFile, relativeFilePath, javaParser);
+                ParsedFileEntry entry = parseSingleFile(projectPath, javaFile, relativeFilePath, javaParser, projectConfig);
                 filesByRelativePath.put(relativeFilePath, entry);
             }
         }
@@ -181,9 +195,9 @@ public class JavaProjectIndexer {
                     : "service";
             for (Path sourceRoot : extraEntry.getValue()) {
                 displaySourceRoots.add(servicePrefix + "/" + toNormalizedRelativePath(extraProjectPath, sourceRoot));
-                for (Path javaFile : collectJavaFiles(sourceRoot)) {
+                for (Path javaFile : collectJavaFiles(sourceRoot, projectConfig.excludeDirs())) {
                     String relativeFilePath = servicePrefix + "/" + toNormalizedRelativePath(extraProjectPath, javaFile);
-                    ParsedFileEntry entry = parseSingleFile(extraProjectPath, javaFile, relativeFilePath, javaParser);
+                    ParsedFileEntry entry = parseSingleFile(extraProjectPath, javaFile, relativeFilePath, javaParser, projectConfig);
                     filesByRelativePath.put(relativeFilePath, entry);
                 }
             }
@@ -195,6 +209,9 @@ public class JavaProjectIndexer {
                 displaySourceRoots,
                 normalizedAdditionalPaths,
                 includeTests,
+                projectConfig,
+                additionalPathsFromConfig,
+                configWarnings,
                 filesByRelativePath,
                 Map.of(),
                 null
@@ -211,6 +228,9 @@ public class JavaProjectIndexer {
 
         Path projectPath = previousSession.projectPath();
         List<Path> sourceRoots = previousSession.sourceRoots();
+        ProjectConfig projectConfig = previousSession.projectConfig() != null
+                ? previousSession.projectConfig()
+                : ProjectConfig.empty();
         Set<String> normalizedChanged = new LinkedHashSet<>();
         for (String raw : changedRelativePaths) {
             if (raw != null && !raw.isBlank()) {
@@ -255,7 +275,7 @@ public class JavaProjectIndexer {
                 continue;
             }
 
-            ParsedFileEntry newEntry = parseSingleFile(projectPath, absFile, relPath, freshParser);
+            ParsedFileEntry newEntry = parseSingleFile(projectPath, absFile, relPath, freshParser, projectConfig);
             updatedFiles.put(relPath, newEntry);
             filesToRecomputeCalls.add(relPath);
             changedTypeFqns.addAll(newEntry.typeFqns());
@@ -298,7 +318,7 @@ public class JavaProjectIndexer {
             for (String extraRelPath : extraFilesToReparse) {
                 Path absFile = projectPath.resolve(extraRelPath).normalize();
                 if (Files.isRegularFile(absFile)) {
-                    updatedFiles.put(extraRelPath, parseSingleFile(projectPath, absFile, extraRelPath, freshParser));
+                    updatedFiles.put(extraRelPath, parseSingleFile(projectPath, absFile, extraRelPath, freshParser, projectConfig));
                     filesToRecomputeCalls.add(extraRelPath);
                     reparsedCount++;
                 }
@@ -311,6 +331,9 @@ public class JavaProjectIndexer {
                 previousSession.index().getSourceRoots(),
                 previousSession.additionalProjectPaths(),
                 previousSession.includeTests(),
+                projectConfig,
+                previousSession.additionalPathsFromConfig(),
+                List.of(),
                 updatedFiles,
                 previousSession.resolvedCallsByMethodId(),
                 filesToRecomputeCalls
@@ -331,7 +354,8 @@ public class JavaProjectIndexer {
             Path projectPath,
             Path sourceFile,
             String relativeFilePath,
-            JavaParser javaParser
+            JavaParser javaParser,
+            ProjectConfig projectConfig
     ) {
         if (relativeFilePath.endsWith(".kt")) {
             KotlinFileParser.ParsedKotlinFile kt = KotlinFileParser.parseFile(sourceFile, relativeFilePath);
@@ -381,6 +405,7 @@ public class JavaProjectIndexer {
                             packageName,
                             relativeFilePath,
                             fileLines,
+                            projectConfig,
                             fileTypes,
                             fileContexts,
                             fileMethodsById,
@@ -415,10 +440,14 @@ public class JavaProjectIndexer {
             List<String> relativeSourceRoots,
             List<Path> additionalProjectPaths,
             boolean includeTests,
+            ProjectConfig projectConfig,
+            boolean additionalPathsFromConfig,
+            List<String> configWarnings,
             Map<String, ParsedFileEntry> filesByRelativePath,
             Map<String, List<OutgoingCall>> previousResolvedCalls,
             Set<String> filesToRecomputeCalls
     ) {
+        ProjectConfig effectiveConfig = projectConfig != null ? projectConfig : ProjectConfig.empty();
         Map<String, IndexedType> typesByFqn = new LinkedHashMap<>();
         Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn = new LinkedHashMap<>();
         Map<String, IndexedMethod> methodsById = new LinkedHashMap<>();
@@ -428,6 +457,9 @@ public class JavaProjectIndexer {
         List<KotlinFileParser.KotlinCallable> allKotlinCallables = new ArrayList<>();
         List<KotlinFileParser.KotlinTypeMetadata> allKotlinTypeMetas = new ArrayList<>();
         List<String> parseWarnings = new ArrayList<>();
+        if (configWarnings != null && !configWarnings.isEmpty()) {
+            parseWarnings.addAll(configWarnings);
+        }
         int parsedFileCount = 0;
 
         for (ParsedFileEntry entry : filesByRelativePath.values()) {
@@ -455,7 +487,8 @@ public class JavaProjectIndexer {
         // Load application*.properties / application*.yml across primary + mesh repos
         ProjectPropertiesLoader.ProjectProperties projectProperties = ProjectPropertiesLoader.load(
                 projectPath,
-                additionalProjectPaths
+                additionalProjectPaths,
+                effectiveConfig.excludeDirs()
         );
 
         // Build cross-file String constant resolver (handles CONSTANTS.CONTROLLER.CYCLE, static imports, ${props})
@@ -466,7 +499,14 @@ public class JavaProjectIndexer {
         );
 
         // Re-resolve HTTP routes now that all project constants & application properties are available
-        resolveHttpRoutesWithConstants(allParsedCallables, methodsById, methodsByTypeFqn, constantResolver, projectProperties);
+        resolveHttpRoutesWithConstants(
+                allParsedCallables,
+                methodsById,
+                methodsByTypeFqn,
+                constantResolver,
+                projectProperties,
+                effectiveConfig
+        );
 
         // Build FQN-based type hierarchy graph across all modules (Java + Kotlin)
         TypeHierarchyIndex typeHierarchy = buildTypeHierarchy(typeContextsByFqn, allKotlinTypeMetas, typesByFqn);
@@ -545,7 +585,13 @@ public class JavaProjectIndexer {
         }
 
         // Pass 3: Cross-Service Mesh linking (Feign/HttpExchange/RestClient/ApiClient HTTP routes + Kafka/Rabbit topics)
-        CrossServiceLinker.linkCrossServiceCalls(methodsById, methodsByTypeFqn, projectProperties, constantResolver);
+        CrossServiceLinker.linkCrossServiceCalls(
+                methodsById,
+                methodsByTypeFqn,
+                projectProperties,
+                constantResolver,
+                effectiveConfig
+        );
 
         String projectName = projectPath.getFileName() != null
                 ? projectPath.getFileName().toString()
@@ -579,6 +625,8 @@ public class JavaProjectIndexer {
                 List.copyOf(sourceRoots),
                 additionalProjectPaths == null ? List.of() : List.copyOf(additionalProjectPaths),
                 includeTests,
+                effectiveConfig,
+                additionalPathsFromConfig,
                 Map.copyOf(filesByRelativePath),
                 Map.copyOf(nextResolvedCalls)
         );
@@ -763,10 +811,11 @@ public class JavaProjectIndexer {
         return combined;
     }
 
-    private List<Path> collectJavaFiles(Path sourceRoot) {
+    private List<Path> collectJavaFiles(Path sourceRoot, Set<String> excludeDirs) {
         try (Stream<Path> stream = Files.walk(sourceRoot)) {
             return stream
                     .filter(Files::isRegularFile)
+                    .filter(path -> !isUnderExcludedDir(sourceRoot, path, excludeDirs))
                     .filter(path -> {
                         String s = path.toString();
                         return s.endsWith(".java") || s.endsWith(".kt");
@@ -778,12 +827,27 @@ public class JavaProjectIndexer {
         }
     }
 
+    private boolean isUnderExcludedDir(Path root, Path file, Set<String> excludeDirs) {
+        if (excludeDirs == null || excludeDirs.isEmpty()) {
+            return false;
+        }
+        Path current = file.getParent();
+        while (current != null && !current.equals(root)) {
+            if (SourceRootDiscoverer.isExcludedDirectory(root, current, excludeDirs)) {
+                return true;
+            }
+            current = current.getParent();
+        }
+        return false;
+    }
+
     private void catalogTypeRecursive(
             CompilationUnit cu,
             TypeDeclaration<?> typeDecl,
             String packageName,
             String relativeFilePath,
             List<String> fileLines,
+            ProjectConfig projectConfig,
             Map<String, IndexedType> typesByFqn,
             Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn,
             Map<String, IndexedMethod> methodsById,
@@ -820,6 +884,7 @@ public class JavaProjectIndexer {
                         typeAnnotations,
                         relativeFilePath,
                         fileLines,
+                        projectConfig,
                         abstractMethodIds,
                         parsedCallables
                 );
@@ -852,6 +917,7 @@ public class JavaProjectIndexer {
                         packageName,
                         relativeFilePath,
                         fileLines,
+                        projectConfig,
                         typesByFqn,
                         typeContextsByFqn,
                         methodsById,
@@ -895,6 +961,7 @@ public class JavaProjectIndexer {
             List<String> typeAnnotations,
             String relativeFilePath,
             List<String> fileLines,
+            ProjectConfig projectConfig,
             Set<String> abstractMethodIds,
             List<ParsedCallable> parsedCallables
     ) {
@@ -913,15 +980,15 @@ public class JavaProjectIndexer {
             abstractMethodIds.add(methodId);
         }
 
-        String httpRoute = extractHttpRoute(typeContext.typeDecl(), typeAnnotations, methodDecl);
-        boolean isInboundController = typeAnnotations.stream().anyMatch(CONTROLLER_ANNOTATIONS::contains);
+        String httpRoute = extractHttpRoute(typeContext.typeDecl(), typeAnnotations, methodDecl, projectConfig);
+        boolean isInboundController = isInboundControllerType(typeAnnotations, projectConfig);
         EntryPointKind entryPointKind = determineEntryPointKind(
                 isInboundController ? httpRoute : null,
                 methodDecl,
                 methodAnnotations
         );
         boolean isEntryPoint = entryPointKind != EntryPointKind.NONE;
-        List<String> effectBadges = extractEffectBadges(typeContext.typeDecl(), methodDecl);
+        List<String> effectBadges = extractEffectBadges(typeContext.typeDecl(), methodDecl, projectConfig);
 
         SourceCodeExtractor.ExtractedCode extracted = SourceCodeExtractor.extract(methodDecl, fileLines);
         parsedCallables.add(new ParsedCallable(methodId, typeContext, methodDecl, extracted));
@@ -1581,8 +1648,10 @@ public class JavaProjectIndexer {
 
     private List<String> extractEffectBadges(
             TypeDeclaration<?> declaringType,
-            MethodDeclaration methodDecl
+            MethodDeclaration methodDecl,
+            ProjectConfig projectConfig
     ) {
+        ProjectConfig cfg = projectConfig != null ? projectConfig : ProjectConfig.empty();
         LinkedHashSet<String> badges = new LinkedHashSet<>();
 
         // Check @Transactional on method first, then fall back to class-level @Transactional
@@ -1599,6 +1668,23 @@ public class JavaProjectIndexer {
             badges.add(clientName != null && !clientName.isBlank()
                     ? "@FeignClient(" + clientName + ")"
                     : "@FeignClient");
+        }
+
+        // Custom HTTP client annotations declared in .methodmesh/config.json
+        boolean isInboundController = isInboundControllerType(extractAnnotationNames(declaringType.getAnnotations()), cfg);
+        if (cfg.hasCustomHttpAnnotations() && !isInboundController) {
+            for (AnnotationExpr ann : declaringType.getAnnotations()) {
+                String name = ann.getName().getIdentifier();
+                if (cfg.isCustomHttpAnnotation(name)) {
+                    badges.add("HTTP:@" + name);
+                }
+            }
+            for (AnnotationExpr ann : methodDecl.getAnnotations()) {
+                String name = ann.getName().getIdentifier();
+                if (cfg.isCustomHttpAnnotation(name)) {
+                    badges.add("HTTP:@" + name);
+                }
+            }
         }
 
         for (AnnotationExpr ann : methodDecl.getAnnotations()) {
@@ -1638,8 +1724,8 @@ public class JavaProjectIndexer {
             badges.add("@HttpExchange");
         }
 
-        // Detect outbound imperative HTTP clients (RestClient, WebClient, RestTemplate) in method body
-        detectOutboundHttpClientBadges(declaringType, methodDecl, badges);
+        // Detect outbound imperative HTTP clients (RestClient, WebClient, RestTemplate, or customApiClientPrefixes) in method body
+        detectOutboundHttpClientBadges(declaringType, methodDecl, cfg, badges);
 
         return List.copyOf(badges);
     }
@@ -1678,34 +1764,38 @@ public class JavaProjectIndexer {
     private void detectOutboundHttpClientBadges(
             TypeDeclaration<?> declaringType,
             MethodDeclaration methodDecl,
+            ProjectConfig projectConfig,
             Set<String> badges
     ) {
         if (methodDecl.getBody().isEmpty()) {
             return;
         }
         Node body = methodDecl.getBody().get();
+        List<String> customPrefixes = projectConfig != null
+                ? projectConfig.customApiClientPrefixes()
+                : List.of();
 
-        // Collect identifiers typed as RestClient / WebClient / RestTemplate in fields, params, and local vars
+        // Collect identifiers typed as RestClient / WebClient / RestTemplate / custom API clients in fields, params, and local vars
         Map<String, String> httpVarKinds = new LinkedHashMap<>();
         for (var member : declaringType.getMembers()) {
             if (member instanceof FieldDeclaration fieldDecl) {
                 for (VariableDeclarator varDecl : fieldDecl.getVariables()) {
-                    classifyHttpClientType(varDecl.getType().asString())
+                    classifyHttpClientType(varDecl.getType().asString(), customPrefixes)
                             .ifPresent(kind -> httpVarKinds.put(varDecl.getNameAsString(), kind));
                 }
             }
         }
         for (Parameter param : methodDecl.getParameters()) {
-            classifyHttpClientType(param.getType().asString())
+            classifyHttpClientType(param.getType().asString(), customPrefixes)
                     .ifPresent(kind -> httpVarKinds.put(param.getNameAsString(), kind));
         }
         for (VariableDeclarator localVar : body.findAll(VariableDeclarator.class)) {
-            classifyHttpClientType(localVar.getType().asString())
+            classifyHttpClientType(localVar.getType().asString(), customPrefixes)
                     .ifPresent(kind -> httpVarKinds.put(localVar.getNameAsString(), kind));
         }
 
         for (ObjectCreationExpr creation : body.findAll(ObjectCreationExpr.class)) {
-            classifyHttpClientType(creation.getType().getNameAsString())
+            classifyHttpClientType(creation.getType().getNameAsString(), customPrefixes)
                     .ifPresent(kind -> badges.add("HTTP:" + kind));
         }
 
@@ -1724,11 +1814,13 @@ public class JavaProjectIndexer {
                 badges.add("HTTP:RestTemplate");
             } else if (rootIdent != null && httpVarKinds.containsKey(rootIdent)) {
                 badges.add("HTTP:" + httpVarKinds.get(rootIdent));
+            } else if (rootIdent != null && matchesCustomApiClientPrefix(rootIdent, customPrefixes)) {
+                badges.add("HTTP:" + rootIdent);
             }
         }
     }
 
-    private Optional<String> classifyHttpClientType(String rawTypeName) {
+    private Optional<String> classifyHttpClientType(String rawTypeName, List<String> customPrefixes) {
         if (rawTypeName == null || rawTypeName.isBlank()) {
             return Optional.empty();
         }
@@ -1748,7 +1840,26 @@ public class JavaProjectIndexer {
         if ("RestTemplate".equals(simple)) {
             return Optional.of("RestTemplate");
         }
+        if (matchesCustomApiClientPrefix(simple, customPrefixes)) {
+            return Optional.of(simple);
+        }
         return Optional.empty();
+    }
+
+    private boolean matchesCustomApiClientPrefix(String identifier, List<String> customPrefixes) {
+        if (identifier == null || identifier.isBlank() || customPrefixes == null || customPrefixes.isEmpty()) {
+            return false;
+        }
+        String lower = identifier.toLowerCase(Locale.ROOT);
+        for (String prefix : customPrefixes) {
+            if (prefix == null || prefix.isBlank() || prefix.contains(".")) {
+                continue;
+            }
+            if (lower.startsWith(prefix.toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String extractRootIdentifier(String scopeExpr) {
@@ -2069,7 +2180,8 @@ public class JavaProjectIndexer {
             Map<String, IndexedMethod> methodsById,
             Map<String, List<IndexedMethod>> methodsByTypeFqn,
             ConstantStringResolver constantResolver,
-            ProjectPropertiesLoader.ProjectProperties projectProperties
+            ProjectPropertiesLoader.ProjectProperties projectProperties,
+            ProjectConfig projectConfig
     ) {
         for (ParsedCallable parsed : allParsedCallables) {
             if (!(parsed.callable() instanceof MethodDeclaration methodDecl)) {
@@ -2086,11 +2198,11 @@ public class JavaProjectIndexer {
                     methodDecl,
                     constantResolver,
                     ctx.compilationUnit(),
-                    ctx.fqn()
+                    ctx.fqn(),
+                    projectConfig
             );
             if (resolvedRoute != null && !resolvedRoute.equals(current.httpRoute())) {
-                boolean isInboundController = current.typeAnnotations().stream()
-                        .anyMatch(CONTROLLER_ANNOTATIONS::contains);
+                boolean isInboundController = isInboundControllerType(current.typeAnnotations(), projectConfig);
                 EntryPointKind nextKind = isInboundController ? EntryPointKind.HTTP : current.entryPointKind();
                 boolean nextEntryPoint = isInboundController || current.isEntryPoint();
                 IndexedMethod updated = current.withHttpRoute(resolvedRoute, nextEntryPoint, nextKind);
@@ -2115,9 +2227,18 @@ public class JavaProjectIndexer {
     private String extractHttpRoute(
             TypeDeclaration<?> declaringType,
             List<String> typeAnnotations,
-            MethodDeclaration methodDecl
+            MethodDeclaration methodDecl,
+            ProjectConfig projectConfig
     ) {
-        return extractHttpRoute(declaringType, typeAnnotations, methodDecl, null, null, null);
+        return extractHttpRoute(declaringType, typeAnnotations, methodDecl, null, null, null, projectConfig);
+    }
+
+    private boolean isInboundControllerType(List<String> typeAnnotations, ProjectConfig projectConfig) {
+        if (typeAnnotations.stream().anyMatch(CONTROLLER_ANNOTATIONS::contains)) {
+            return true;
+        }
+        return projectConfig != null
+                && typeAnnotations.stream().anyMatch(projectConfig::isCustomControllerAnnotation);
     }
 
     private String extractHttpRoute(
@@ -2126,22 +2247,32 @@ public class JavaProjectIndexer {
             MethodDeclaration methodDecl,
             ConstantStringResolver constantResolver,
             CompilationUnit cu,
-            String declaringTypeFqn
+            String declaringTypeFqn,
+            ProjectConfig projectConfig
     ) {
-        boolean isController = typeAnnotations.stream().anyMatch(CONTROLLER_ANNOTATIONS::contains);
+        ProjectConfig cfg = projectConfig != null ? projectConfig : ProjectConfig.empty();
+        boolean isController = isInboundControllerType(typeAnnotations, cfg);
         boolean isFeignClient = typeAnnotations.contains("FeignClient");
+        boolean hasCustomTypeHttpAnn = cfg.hasCustomHttpAnnotations()
+                && typeAnnotations.stream().anyMatch(cfg::isCustomHttpAnnotation);
+        boolean hasCustomMethodHttpAnn = cfg.hasCustomHttpAnnotations()
+                && methodDecl.getAnnotations().stream()
+                        .anyMatch(a -> cfg.isCustomHttpAnnotation(a.getName().getIdentifier()));
         boolean isHttpExchangeType = typeAnnotations.contains("HttpExchange")
                 || methodDecl.getAnnotations().stream()
                         .anyMatch(a -> HTTP_EXCHANGE_METHODS.containsKey(a.getName().getIdentifier()));
 
-        if (!isController && !isFeignClient && !isHttpExchangeType) {
+        if (!isController && !isFeignClient && !isHttpExchangeType && !hasCustomTypeHttpAnn && !hasCustomMethodHttpAnn) {
             return null;
         }
 
         String basePath = declaringType.getAnnotations().stream()
                 .filter(a -> {
                     String n = a.getName().getIdentifier();
-                    return "RequestMapping".equals(n) || "HttpExchange".equals(n) || "Path".equals(n);
+                    return "RequestMapping".equals(n)
+                            || "HttpExchange".equals(n)
+                            || "Path".equals(n)
+                            || cfg.isCustomHttpAnnotation(n);
                 })
                 .findFirst()
                 .map(a -> extractMappingPath(a, constantResolver, cu, declaringTypeFqn))
@@ -2161,6 +2292,9 @@ public class JavaProjectIndexer {
             String httpMethod = MAPPING_HTTP_METHODS.get(annName);
             if (httpMethod == null) {
                 httpMethod = HTTP_EXCHANGE_METHODS.get(annName);
+            }
+            if (httpMethod == null) {
+                httpMethod = cfg.customHttpMethodVerb(annName).orElse(null);
             }
             if (httpMethod != null) {
                 String methodPath = extractMappingPath(annotation, constantResolver, cu, declaringTypeFqn);
@@ -2269,6 +2403,8 @@ public class JavaProjectIndexer {
             List<Path> sourceRoots,
             List<Path> additionalProjectPaths,
             boolean includeTests,
+            ProjectConfig projectConfig,
+            boolean additionalPathsFromConfig,
             Map<String, ParsedFileEntry> filesByRelativePath,
             Map<String, List<OutgoingCall>> resolvedCallsByMethodId
     ) {

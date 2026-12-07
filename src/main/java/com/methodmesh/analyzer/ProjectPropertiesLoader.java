@@ -38,6 +38,14 @@ public final class ProjectPropertiesLoader {
     }
 
     public static ProjectProperties load(Path primaryProjectPath, List<Path> additionalProjectPaths) {
+        return load(primaryProjectPath, additionalProjectPaths, Set.of());
+    }
+
+    public static ProjectProperties load(
+            Path primaryProjectPath,
+            List<Path> additionalProjectPaths,
+            Set<String> extraExcludeDirs
+    ) {
         List<Path> roots = new ArrayList<>();
         if (primaryProjectPath != null) {
             roots.add(primaryProjectPath);
@@ -46,6 +54,7 @@ public final class ProjectPropertiesLoader {
             roots.addAll(additionalProjectPaths);
         }
 
+        Set<String> excludes = extraExcludeDirs == null ? Set.of() : extraExcludeDirs;
         Map<String, String> merged = new LinkedHashMap<>();
         Set<String> contextPaths = new LinkedHashSet<>();
 
@@ -53,7 +62,7 @@ public final class ProjectPropertiesLoader {
             if (root == null || !Files.isDirectory(root)) {
                 continue;
             }
-            List<Path> configFiles = discoverConfigFiles(root);
+            List<Path> configFiles = discoverConfigFiles(root, excludes);
             // Sort so base application.properties / application.yml are loaded first
             configFiles.sort(Comparator
                     .comparingInt(ProjectPropertiesLoader::priorityOf)
@@ -97,15 +106,20 @@ public final class ProjectPropertiesLoader {
         return 3;
     }
 
-    private static List<Path> discoverConfigFiles(Path root) {
+    private static List<Path> discoverConfigFiles(Path root, Set<String> extraExcludeDirs) {
         List<Path> found = new ArrayList<>();
         try {
             Files.walkFileTree(root, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
                     Path fileName = dir.getFileName();
-                    if (!dir.equals(root) && fileName != null && IGNORED_DIRS.contains(fileName.toString())) {
-                        return FileVisitResult.SKIP_SUBTREE;
+                    if (!dir.equals(root)) {
+                        if (fileName != null && IGNORED_DIRS.contains(fileName.toString())) {
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
+                        if (SourceRootDiscoverer.isExcludedDirectory(root, dir, extraExcludeDirs)) {
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
                     }
                     // Skip src/test/resources to avoid polluting production config with test overrides
                     String norm = dir.toString().replace('\\', '/').toLowerCase(Locale.ROOT);
@@ -264,6 +278,10 @@ public final class ProjectPropertiesLoader {
          *   -> ["/v1/financial_cycles", "/financial_cycles"]
          */
         public List<String> resolveApiClientPaths(String rawConnectionKey) {
+            return resolveApiClientPaths(rawConnectionKey, List.of());
+        }
+
+        public List<String> resolveApiClientPaths(String rawConnectionKey, List<String> customApiClientPrefixes) {
             if (rawConnectionKey == null || rawConnectionKey.isBlank() || values.isEmpty()) {
                 return List.of();
             }
@@ -274,6 +292,41 @@ public final class ProjectPropertiesLoader {
             String directExact = values.get(key);
             if (directExact != null && !directExact.isBlank()) {
                 candidates.add(joinUrlParts(resolvePlaceholders(directExact)));
+            }
+
+            // Custom configured prefixes from .methodmesh/config.json take priority
+            if (customApiClientPrefixes != null && !customApiClientPrefixes.isEmpty()) {
+                int dotIdxCustom = key.indexOf('.');
+                for (String rawPrefix : customApiClientPrefixes) {
+                    if (rawPrefix == null || rawPrefix.isBlank()) {
+                        continue;
+                    }
+                    String prefix = rawPrefix.replaceAll("^\\.+|\\.+$", "").trim();
+                    if (prefix.isEmpty()) {
+                        continue;
+                    }
+                    String exactPrefixed = values.get(prefix + "." + key);
+                    if (exactPrefixed != null && !exactPrefixed.isBlank()) {
+                        addGroupRouteCandidates(prefix, resolvePlaceholders(exactPrefixed), candidates);
+                    }
+                    String exactPrefixedPath = values.get(prefix + "." + key + ".path");
+                    if (exactPrefixedPath != null && !exactPrefixedPath.isBlank()) {
+                        addGroupRouteCandidates(prefix + "." + key, resolvePlaceholders(exactPrefixedPath), candidates);
+                    }
+                    if (dotIdxCustom > 0 && dotIdxCustom < key.length() - 1) {
+                        String service = key.substring(0, dotIdxCustom).trim();
+                        String endpoint = key.substring(dotIdxCustom + 1).trim();
+                        String groupPrefix = prefix + "." + service;
+                        String withPath = values.get(groupPrefix + ".path." + endpoint);
+                        if (withPath != null && !withPath.isBlank()) {
+                            addGroupRouteCandidates(groupPrefix, resolvePlaceholders(withPath), candidates);
+                        }
+                        String flat = values.get(groupPrefix + "." + endpoint);
+                        if (flat != null && !flat.isBlank()) {
+                            addGroupRouteCandidates(groupPrefix, resolvePlaceholders(flat), candidates);
+                        }
+                    }
+                }
             }
 
             int dotIdx = key.indexOf('.');

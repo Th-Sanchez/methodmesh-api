@@ -60,8 +60,19 @@ public final class CrossServiceLinker {
             ProjectPropertiesLoader.ProjectProperties properties,
             ConstantStringResolver constantResolver
     ) {
+        linkCrossServiceCalls(methodsById, methodsByTypeFqn, properties, constantResolver, ProjectConfig.empty());
+    }
+
+    public static void linkCrossServiceCalls(
+            Map<String, IndexedMethod> methodsById,
+            Map<String, List<IndexedMethod>> methodsByTypeFqn,
+            ProjectPropertiesLoader.ProjectProperties properties,
+            ConstantStringResolver constantResolver,
+            ProjectConfig projectConfig
+    ) {
         ProjectPropertiesLoader.ProjectProperties props =
                 properties != null ? properties : ProjectPropertiesLoader.ProjectProperties.empty();
+        ProjectConfig config = projectConfig != null ? projectConfig : ProjectConfig.empty();
 
         Map<String, List<IndexedMethod>> controllersByExactRoute = new LinkedHashMap<>();
         Map<String, List<IndexedMethod>> controllersByPathOnly = new LinkedHashMap<>();
@@ -70,7 +81,8 @@ public final class CrossServiceLinker {
         // 1. Index server HTTP routes & Kafka/Rabbit consumers
         for (IndexedMethod method : methodsById.values()) {
             boolean isController = method.typeAnnotations().contains("RestController")
-                    || method.typeAnnotations().contains("Controller");
+                    || method.typeAnnotations().contains("Controller")
+                    || method.entryPointKind() == EntryPointKind.HTTP;
 
             if (isController && method.httpRoute() != null && !method.httpRoute().isBlank()) {
                 String expandedRoute = props.resolvePlaceholders(method.httpRoute());
@@ -127,7 +139,8 @@ public final class CrossServiceLinker {
                         props,
                         constantResolver,
                         connectionKeyByVar,
-                        verbsByConnectionVar
+                        verbsByConnectionVar,
+                        config
                 );
                 if (linked != call) {
                     changed = true;
@@ -184,12 +197,13 @@ public final class CrossServiceLinker {
             ProjectPropertiesLoader.ProjectProperties props,
             ConstantStringResolver constantResolver,
             Map<String, String> connectionKeyByVar,
-            Map<String, Set<String>> verbsByConnectionVar
+            Map<String, Set<String>> verbsByConnectionVar,
+            ProjectConfig config
     ) {
-        // Case A: Call to a @FeignClient or @HttpExchange interface method
+        // Case A: Call to a @FeignClient, @HttpExchange, or custom HTTP client interface method
         if (call.targetMethodId() != null) {
             IndexedMethod target = methodsById.get(call.targetMethodId());
-            if (target != null && isDeclarativeHttpClient(target) && target.httpRoute() != null) {
+            if (target != null && isDeclarativeHttpClient(target, config) && target.httpRoute() != null) {
                 List<IndexedMethod> matched = findMatchingControllers(
                         props.resolvePlaceholders(target.httpRoute()),
                         sourceMethod.declaringTypeFqn(),
@@ -206,11 +220,12 @@ public final class CrossServiceLinker {
         String exprLower = expr.toLowerCase(Locale.ROOT);
         String methodLower = call.methodName() != null ? call.methodName().toLowerCase(Locale.ROOT) : "";
 
-        // Case B: RestClient / WebClient / RestTemplate literal or constant URI call
+        // Case B: RestClient / WebClient / RestTemplate / custom API client literal or constant URI call
         if (!call.isProjectCode()
                 && (exprLower.contains("restclient")
                 || exprLower.contains("webclient")
                 || exprLower.contains("resttemplate")
+                || matchesCustomApiClientPrefix(exprLower, config)
                 || "uri".equals(methodLower)
                 || "getforobject".equals(methodLower)
                 || "postforobject".equals(methodLower)
@@ -251,6 +266,7 @@ public final class CrossServiceLinker {
                                     verb,
                                     sourceMethod.declaringTypeFqn(),
                                     props,
+                                    config.customApiClientPrefixes(),
                                     controllersByExactRoute,
                                     controllersByPathOnly
                             );
@@ -273,6 +289,7 @@ public final class CrossServiceLinker {
                             preferredVerb,
                             sourceMethod.declaringTypeFqn(),
                             props,
+                            config.customApiClientPrefixes(),
                             controllersByExactRoute,
                             controllersByPathOnly
                     );
@@ -291,6 +308,7 @@ public final class CrossServiceLinker {
                             directVerb,
                             sourceMethod.declaringTypeFqn(),
                             props,
+                            config.customApiClientPrefixes(),
                             controllersByExactRoute,
                             controllersByPathOnly
                     );
@@ -330,10 +348,11 @@ public final class CrossServiceLinker {
             String preferredVerb,
             String excludeTypeFqn,
             ProjectPropertiesLoader.ProjectProperties props,
+            List<String> customApiClientPrefixes,
             Map<String, List<IndexedMethod>> controllersByExactRoute,
             Map<String, List<IndexedMethod>> controllersByPathOnly
     ) {
-        List<String> candidatePaths = props.resolveApiClientPaths(connectionKey);
+        List<String> candidatePaths = props.resolveApiClientPaths(connectionKey, customApiClientPrefixes);
         for (String path : candidatePaths) {
             String route = preferredVerb != null ? preferredVerb + " " + path : path;
             List<IndexedMethod> matched = findMatchingControllers(
@@ -425,10 +444,43 @@ public final class CrossServiceLinker {
         );
     }
 
-    private static boolean isDeclarativeHttpClient(IndexedMethod method) {
-        return method.typeAnnotations().contains("FeignClient")
+    private static boolean isDeclarativeHttpClient(IndexedMethod method, ProjectConfig config) {
+        if (method.typeAnnotations().contains("FeignClient")
                 || method.typeAnnotations().contains("HttpExchange")
-                || method.effectBadges().stream().anyMatch(b -> b.startsWith("@FeignClient") || b.startsWith("@HttpExchange"));
+                || method.effectBadges().stream().anyMatch(b -> b.startsWith("@FeignClient") || b.startsWith("@HttpExchange"))) {
+            return true;
+        }
+        if (config != null && config.hasCustomHttpAnnotations()) {
+            boolean hasCustomClientType = method.typeAnnotations().stream()
+                    .anyMatch(a -> config.isCustomClientAnnotation(a)
+                            || (config.isCustomHttpAnnotation(a) && !config.isCustomControllerAnnotation(a)));
+            boolean hasCustomMethodAnn = method.annotations().stream()
+                    .anyMatch(config::isCustomHttpAnnotation);
+            if ((hasCustomClientType || hasCustomMethodAnn) && method.entryPointKind() != EntryPointKind.HTTP) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesCustomApiClientPrefix(String exprLower, ProjectConfig config) {
+        if (config == null || config.customApiClientPrefixes().isEmpty() || exprLower.isEmpty()) {
+            return false;
+        }
+        for (String prefix : config.customApiClientPrefixes()) {
+            String lower = prefix.toLowerCase(Locale.ROOT);
+            if (!lower.isEmpty() && exprLower.contains(lower)) {
+                return true;
+            }
+            int lastDot = lower.lastIndexOf('.');
+            if (lastDot >= 0 && lastDot < lower.length() - 1) {
+                String tail = lower.substring(lastDot + 1);
+                if (tail.length() >= 3 && exprLower.contains(tail)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static List<IndexedMethod> findMatchingControllers(
