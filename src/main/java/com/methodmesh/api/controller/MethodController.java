@@ -1,5 +1,7 @@
 package com.methodmesh.api.controller;
 
+import com.methodmesh.api.dto.DatabaseImpactRequest;
+import com.methodmesh.api.dto.DatabaseImpactResponse;
 import com.methodmesh.api.dto.DataFlowRequest;
 import com.methodmesh.api.dto.DataFlowResponse;
 import com.methodmesh.api.dto.MethodDetailResponse;
@@ -74,6 +76,18 @@ public class MethodController {
                 request.methodId(),
                 request.symbol(),
                 request.canvasMethodIds()
+        );
+    }
+
+    @PostMapping("/database-impact")
+    public DatabaseImpactResponse analyzeDatabaseImpact(@RequestBody DatabaseImpactRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("Request body must not be null");
+        }
+        return projectStateService.analyzeDatabaseImpact(
+                request.methodIds(),
+                request.rootMethodId(),
+                request.maxDepth()
         );
     }
 }

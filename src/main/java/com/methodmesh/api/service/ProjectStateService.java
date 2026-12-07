@@ -4,6 +4,7 @@ import com.methodmesh.analyzer.JavaProjectIndexer;
 import com.methodmesh.api.dto.AiAnalyzeRequest;
 import com.methodmesh.api.dto.AiAnalyzeResponse;
 import com.methodmesh.api.dto.ArchitectureMapResponse;
+import com.methodmesh.api.dto.DatabaseImpactResponse;
 import com.methodmesh.api.dto.DataFlowResponse;
 import com.methodmesh.api.dto.ExpandedEdgeDto;
 import com.methodmesh.api.dto.GitDiffResponse;
@@ -76,6 +77,7 @@ public class ProjectStateService {
     private final AiAssistantService aiAssistantService;
     private final ArchitectureDiagnosticsService diagnosticsService;
     private final ArchitectureMapService architectureMapService;
+    private final DatabaseAccessAnalyzer databaseAccessAnalyzer;
     private final TelemetryTraceService telemetryTraceService;
     private final Object indexUpdateLock = new Object();
     private final AtomicReference<LoadedProjectState> currentState = new AtomicReference<>();
@@ -90,6 +92,7 @@ public class ProjectStateService {
             AiAssistantService aiAssistantService,
             ArchitectureDiagnosticsService diagnosticsService,
             ArchitectureMapService architectureMapService,
+            DatabaseAccessAnalyzer databaseAccessAnalyzer,
             TelemetryTraceService telemetryTraceService
     ) {
         this.indexer = indexer;
@@ -101,6 +104,7 @@ public class ProjectStateService {
         this.aiAssistantService = aiAssistantService;
         this.diagnosticsService = diagnosticsService;
         this.architectureMapService = architectureMapService;
+        this.databaseAccessAnalyzer = databaseAccessAnalyzer;
         this.telemetryTraceService = telemetryTraceService;
     }
 
@@ -136,8 +140,9 @@ public class ProjectStateService {
             session = indexer.indexProjectSession(projectRoot, includeTests, additionalRoots);
             index = session.index();
             Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(index);
-            diagnostics = diagnosticsService.analyze(index);
-            currentState.set(new LoadedProjectState(session, index, incomingCallers, diagnostics));
+            DatabaseAccessAnalyzer.DatabaseAccessSnapshot dbSnapshot = databaseAccessAnalyzer.analyze(index);
+            diagnostics = diagnosticsService.analyze(index, dbSnapshot);
+            currentState.set(new LoadedProjectState(session, index, incomingCallers, diagnostics, dbSnapshot));
         }
 
         fileWatcherService.watch(projectRoot, index.getSourceRoots(), this::handleWatchedFilesChanged);
@@ -188,8 +193,9 @@ public class ProjectStateService {
             reindexedFileCount = updateResult.reindexedFileCount();
 
             Map<String, List<IndexedMethod>> incomingCallers = buildIncomingCallersIndex(updatedIndex);
-            diagnostics = diagnosticsService.analyze(updatedIndex);
-            currentState.set(new LoadedProjectState(updatedSession, updatedIndex, incomingCallers, diagnostics));
+            DatabaseAccessAnalyzer.DatabaseAccessSnapshot dbSnapshot = databaseAccessAnalyzer.analyze(updatedIndex);
+            diagnostics = diagnosticsService.analyze(updatedIndex, dbSnapshot);
+            currentState.set(new LoadedProjectState(updatedSession, updatedIndex, incomingCallers, diagnostics, dbSnapshot));
         }
 
         fileWatcherService.broadcastReload(new ProjectReloadEventDto(
@@ -258,6 +264,21 @@ public class ProjectStateService {
     public ArchitectureMapResponse getArchitectureMap(String groupBy) {
         LoadedProjectState state = requireState();
         return architectureMapService.buildMap(state.index(), state.diagnostics(), groupBy);
+    }
+
+    public DatabaseImpactResponse analyzeDatabaseImpact(
+            List<String> methodIds,
+            String rootMethodId,
+            Integer maxDepth
+    ) {
+        LoadedProjectState state = requireState();
+        return databaseAccessAnalyzer.computeImpact(
+                state.index(),
+                state.databaseAccess(),
+                methodIds,
+                rootMethodId,
+                maxDepth
+        );
     }
 
     public TelemetryTraceResponse analyzeTelemetryTrace(String rawJson) {
@@ -915,7 +936,8 @@ public class ProjectStateService {
             JavaProjectIndexer.IndexedProjectSession session,
             ProjectIndex index,
             Map<String, List<IndexedMethod>> incomingCallersByMethodId,
-            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics
+            ArchitectureDiagnosticsService.DiagnosticsSnapshot diagnostics,
+            DatabaseAccessAnalyzer.DatabaseAccessSnapshot databaseAccess
     ) {
     }
 }

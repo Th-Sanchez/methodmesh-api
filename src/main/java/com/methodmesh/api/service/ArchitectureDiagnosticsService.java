@@ -2,6 +2,7 @@ package com.methodmesh.api.service;
 
 import com.methodmesh.api.dto.MethodDiagnosticDto;
 import com.methodmesh.api.dto.ProjectDiagnosticsResponse;
+import com.methodmesh.api.dto.TableAccessDto;
 import com.methodmesh.index.EntryPointKind;
 import com.methodmesh.index.IndexedMethod;
 import com.methodmesh.index.IndexedType;
@@ -26,11 +27,13 @@ import java.util.regex.Pattern;
 import org.springframework.stereotype.Service;
 
 /**
- * Static architectural and Spring pitfall diagnostics computed across ProjectIndex:
+ * Static architectural and Spring/JPA pitfall diagnostics computed across ProjectIndex:
  * - SPRING_TX_SELF_INVOCATION: same-class call bypassing Spring @Transactional proxy
  * - HTTP_INSIDE_TRANSACTION: outbound HTTP client call inside an active @Transactional method
  * - REPO_CALL_IN_LOOP: @Repository / @Query invocation inside a loop (potential N+1)
  * - PACKAGE_CYCLE: cyclic package dependencies detected via Tarjan SCC
+ * - JPA_EAGER_COLLECTION: @OneToMany / @ManyToMany with FetchType.EAGER on referenced JPA entities
+ * - TX_MISSING_READ_ONLY: @Transactional without readOnly=true performing only READ repository calls
  */
 @Service
 public class ArchitectureDiagnosticsService {
@@ -40,6 +43,16 @@ public class ArchitectureDiagnosticsService {
     );
 
     public DiagnosticsSnapshot analyze(ProjectIndex index) {
+        return analyze(index, null);
+    }
+
+    public DiagnosticsSnapshot analyze(
+            ProjectIndex index,
+            DatabaseAccessAnalyzer.DatabaseAccessSnapshot dbSnapshot
+    ) {
+        DatabaseAccessAnalyzer.DatabaseAccessSnapshot resolvedDb = dbSnapshot != null
+                ? dbSnapshot
+                : new DatabaseAccessAnalyzer().analyze(index);
         Map<String, List<MethodDiagnosticDto>> byMethod = new LinkedHashMap<>();
         List<MethodDiagnosticDto> all = new ArrayList<>();
 
@@ -177,6 +190,18 @@ public class ArchitectureDiagnosticsService {
                         }
                     }
                 }
+            }
+
+            if (!methodDiags.isEmpty()) {
+                // Continue adding JPA diagnostics before finalizing
+            }
+
+            // Rule 5: JPA_EAGER_COLLECTION on entities referenced/touched by this method
+            checkEagerCollectionEntities(method, index, resolvedDb, methodDiags);
+
+            // Rule 6: TX_MISSING_READ_ONLY on @Transactional (non-readOnly) methods doing only READ repo calls
+            if (isTransactional && !isTransactionalReadOnly(method)) {
+                checkMissingReadOnlyTransaction(method, index, resolvedDb, methodDiags);
             }
 
             if (!methodDiags.isEmpty()) {
@@ -346,6 +371,165 @@ public class ArchitectureDiagnosticsService {
 
     private boolean hasTransactionalBadge(IndexedMethod method) {
         return method.effectBadges().stream().anyMatch(b -> b.startsWith("@Transactional"));
+    }
+
+    private boolean isTransactionalReadOnly(IndexedMethod method) {
+        return method.effectBadges().contains("@Transactional(readOnly)");
+    }
+
+    private void checkEagerCollectionEntities(
+            IndexedMethod method,
+            ProjectIndex index,
+            DatabaseAccessAnalyzer.DatabaseAccessSnapshot dbSnapshot,
+            List<MethodDiagnosticDto> out
+    ) {
+        if (dbSnapshot.entitiesByFqn().isEmpty()) {
+            return;
+        }
+        Map<String, DatabaseAccessAnalyzer.EntityInfo> referencedEagerEntities = new LinkedHashMap<>();
+
+        // 1. Entities accessed via repository calls in this method
+        for (TableAccessDto access : dbSnapshot.directAccessesByMethodId().getOrDefault(method.id(), List.of())) {
+            if (access.entityFqn() != null) {
+                DatabaseAccessAnalyzer.EntityInfo info = dbSnapshot.entitiesByFqn().get(access.entityFqn());
+                if (info != null && !info.eagerCollectionFields().isEmpty()) {
+                    referencedEagerEntities.putIfAbsent(info.fqn(), info);
+                }
+            }
+        }
+
+        // 2. Entities referenced in return type or parameters (handles controllers/services returning entities directly)
+        List<String> rawTypes = new ArrayList<>(method.parameterTypes());
+        if (method.returnType() != null) {
+            rawTypes.add(method.returnType());
+        }
+        for (String rawType : rawTypes) {
+            for (String token : extractTypeNameTokens(rawType)) {
+                for (DatabaseAccessAnalyzer.EntityInfo info : dbSnapshot.entitiesByFqn().values()) {
+                    if (!info.eagerCollectionFields().isEmpty()
+                            && (info.fqn().equals(token) || info.simpleName().equals(token))) {
+                        referencedEagerEntities.putIfAbsent(info.fqn(), info);
+                    }
+                }
+            }
+        }
+
+        for (DatabaseAccessAnalyzer.EntityInfo entity : referencedEagerEntities.values()) {
+            for (DatabaseAccessAnalyzer.EagerCollectionField eager : entity.eagerCollectionFields()) {
+                out.add(new MethodDiagnosticDto(
+                        "JPA_EAGER_COLLECTION",
+                        "WARNING",
+                        "Coleção JPA EAGER em " + entity.simpleName(),
+                        "A entidade referenciada " + entity.simpleName() + " possui @" + eager.annotationName()
+                                + "(fetch = FetchType.EAGER) no campo '" + eager.fieldName()
+                                + "'. Prefira FetchType.LAZY com JOIN FETCH ou @EntityGraph para evitar N+1 e produtos cartesianos.",
+                        1,
+                        method.id(),
+                        method.className(),
+                        method.methodName()
+                ));
+            }
+        }
+    }
+
+    private void checkMissingReadOnlyTransaction(
+            IndexedMethod method,
+            ProjectIndex index,
+            DatabaseAccessAnalyzer.DatabaseAccessSnapshot dbSnapshot,
+            List<MethodDiagnosticDto> out
+    ) {
+        // Walk direct calls + shallow transitive project helpers (up to depth 3)
+        int readCount = 0;
+        int writeCount = 0;
+        boolean hasSideEffect = false;
+
+        Set<String> visited = new HashSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        Map<String, Integer> depths = new HashMap<>();
+
+        visited.add(method.id());
+        queue.add(method.id());
+        depths.put(method.id(), 0);
+
+        while (!queue.isEmpty()) {
+            String currId = queue.poll();
+            int depth = depths.getOrDefault(currId, 0);
+            IndexedMethod curr = index.findMethodById(currId).orElse(null);
+            if (curr == null) {
+                continue;
+            }
+
+            for (TableAccessDto access : dbSnapshot.directAccessesByMethodId().getOrDefault(currId, List.of())) {
+                if ("WRITE".equals(access.operation())) {
+                    writeCount++;
+                } else {
+                    readCount++;
+                }
+            }
+
+            for (OutgoingCall call : curr.outgoingCalls()) {
+                if (call.resolutionKind() == ResolutionKind.EVENT_LISTENER
+                        || call.resolutionKind() == ResolutionKind.CROSS_SERVICE
+                        || "publishEvent".equals(call.methodName())) {
+                    hasSideEffect = true;
+                    break;
+                }
+                if (call.expression() != null) {
+                    String lowerExpr = call.expression().toLowerCase();
+                    if (lowerExpr.contains("kafkatemplate.") || lowerExpr.contains("rabbittemplate.")) {
+                        hasSideEffect = true;
+                        break;
+                    }
+                }
+                if (depth < 3 && call.isProjectCode()) {
+                    for (IndexedMethod target : resolveCallTargets(call, index)) {
+                        if (visited.add(target.id())) {
+                            depths.put(target.id(), depth + 1);
+                            queue.add(target.id());
+                        }
+                    }
+                }
+            }
+
+            if (writeCount > 0 || hasSideEffect) {
+                return;
+            }
+        }
+
+        if (readCount > 0) {
+            out.add(new MethodDiagnosticDto(
+                    "TX_MISSING_READ_ONLY",
+                    "INFO",
+                    "@Transactional sem readOnly = true",
+                    "Este método é @Transactional mas realiza apenas operações READ de repositório (" + readCount
+                            + " leitura(s), 0 escritas). Adicionar @Transactional(readOnly = true) desativa dirty-checking do Hibernate e permite roteamento para réplicas de leitura.",
+                    1,
+                    method.id(),
+                    method.className(),
+                    method.methodName()
+            ));
+        }
+    }
+
+    private List<String> extractTypeNameTokens(String rawType) {
+        if (rawType == null || rawType.isBlank()) {
+            return List.of();
+        }
+        List<String> tokens = new ArrayList<>();
+        String cleaned = rawType.replace("[]", "").replace("...", "").trim();
+        tokens.add(cleaned);
+        int lt = cleaned.indexOf('<');
+        int gt = cleaned.lastIndexOf('>');
+        if (lt >= 0 && gt > lt) {
+            tokens.add(cleaned.substring(0, lt).trim());
+            for (String arg : cleaned.substring(lt + 1, gt).split(",")) {
+                String t = arg.replace("[]", "").trim();
+                if (!t.isEmpty()) {
+                    tokens.add(t);
+                }
+            }
+        }
+        return tokens;
     }
 
     private boolean hasOutboundHttpBadge(IndexedMethod method) {
