@@ -51,4 +51,30 @@ public record IndexedMethod(
                 List.copyOf(calls)
         );
     }
+
+    public IndexedMethod withHttpRoute(String resolvedHttpRoute, boolean nextIsEntryPoint, EntryPointKind nextEntryPointKind) {
+        return new IndexedMethod(
+                id,
+                declaringTypeFqn,
+                className,
+                packageName,
+                methodName,
+                signature,
+                parameterTypes,
+                returnType,
+                isConstructor,
+                nextIsEntryPoint,
+                nextEntryPointKind,
+                resolvedHttpRoute,
+                typeKind,
+                typeAnnotations,
+                annotations,
+                effectBadges,
+                filePath,
+                startLine,
+                endLine,
+                sourceCode,
+                outgoingCalls
+        );
+    }
 }

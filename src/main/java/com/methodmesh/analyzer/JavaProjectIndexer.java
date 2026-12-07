@@ -81,13 +81,23 @@ public class JavaProjectIndexer {
             "ApplicationModuleListener"
     );
 
-    private static final Map<String, String> MAPPING_HTTP_METHODS = Map.of(
-            "GetMapping", "GET",
-            "PostMapping", "POST",
-            "PutMapping", "PUT",
-            "DeleteMapping", "DELETE",
-            "PatchMapping", "PATCH",
-            "RequestMapping", "REQUEST"
+    private static final Map<String, String> MAPPING_HTTP_METHODS = Map.ofEntries(
+            Map.entry("GetMapping", "GET"),
+            Map.entry("PostMapping", "POST"),
+            Map.entry("PutMapping", "PUT"),
+            Map.entry("DeleteMapping", "DELETE"),
+            Map.entry("PatchMapping", "PATCH"),
+            Map.entry("RequestMapping", "REQUEST"),
+            Map.entry("Get", "GET"),
+            Map.entry("Post", "POST"),
+            Map.entry("Put", "PUT"),
+            Map.entry("Delete", "DELETE"),
+            Map.entry("Patch", "PATCH"),
+            Map.entry("GET", "GET"),
+            Map.entry("POST", "POST"),
+            Map.entry("PUT", "PUT"),
+            Map.entry("DELETE", "DELETE"),
+            Map.entry("PATCH", "PATCH")
     );
 
     private static final Map<String, String> HTTP_EXCHANGE_METHODS = Map.of(
@@ -442,6 +452,22 @@ public class JavaProjectIndexer {
             allKotlinTypeMetas.addAll(entry.kotlinTypeMetas());
         }
 
+        // Load application*.properties / application*.yml across primary + mesh repos
+        ProjectPropertiesLoader.ProjectProperties projectProperties = ProjectPropertiesLoader.load(
+                projectPath,
+                additionalProjectPaths
+        );
+
+        // Build cross-file String constant resolver (handles CONSTANTS.CONTROLLER.CYCLE, static imports, ${props})
+        ConstantStringResolver constantResolver = new ConstantStringResolver(
+                typeContextsByFqn,
+                typesByFqn,
+                projectProperties
+        );
+
+        // Re-resolve HTTP routes now that all project constants & application properties are available
+        resolveHttpRoutesWithConstants(allParsedCallables, methodsById, methodsByTypeFqn, constantResolver, projectProperties);
+
         // Build FQN-based type hierarchy graph across all modules (Java + Kotlin)
         TypeHierarchyIndex typeHierarchy = buildTypeHierarchy(typeContextsByFqn, allKotlinTypeMetas, typesByFqn);
 
@@ -518,8 +544,8 @@ public class JavaProjectIndexer {
             }
         }
 
-        // Pass 3: Cross-Service Mesh linking (Feign/HttpExchange/RestClient HTTP routes + Kafka/Rabbit topics)
-        CrossServiceLinker.linkCrossServiceCalls(methodsById, methodsByTypeFqn);
+        // Pass 3: Cross-Service Mesh linking (Feign/HttpExchange/RestClient/ApiClient HTTP routes + Kafka/Rabbit topics)
+        CrossServiceLinker.linkCrossServiceCalls(methodsById, methodsByTypeFqn, projectProperties, constantResolver);
 
         String projectName = projectPath.getFileName() != null
                 ? projectPath.getFileName().toString()
@@ -2038,10 +2064,69 @@ public class JavaProjectIndexer {
         return "String[]".equals(paramType);
     }
 
+    private void resolveHttpRoutesWithConstants(
+            List<ParsedCallable> allParsedCallables,
+            Map<String, IndexedMethod> methodsById,
+            Map<String, List<IndexedMethod>> methodsByTypeFqn,
+            ConstantStringResolver constantResolver,
+            ProjectPropertiesLoader.ProjectProperties projectProperties
+    ) {
+        for (ParsedCallable parsed : allParsedCallables) {
+            if (!(parsed.callable() instanceof MethodDeclaration methodDecl)) {
+                continue;
+            }
+            IndexedMethod current = methodsById.get(parsed.methodId());
+            if (current == null) {
+                continue;
+            }
+            FallbackCallResolver.TypeContext ctx = parsed.typeContext();
+            String resolvedRoute = extractHttpRoute(
+                    ctx.typeDecl(),
+                    current.typeAnnotations(),
+                    methodDecl,
+                    constantResolver,
+                    ctx.compilationUnit(),
+                    ctx.fqn()
+            );
+            if (resolvedRoute != null && !resolvedRoute.equals(current.httpRoute())) {
+                boolean isInboundController = current.typeAnnotations().stream()
+                        .anyMatch(CONTROLLER_ANNOTATIONS::contains);
+                EntryPointKind nextKind = isInboundController ? EntryPointKind.HTTP : current.entryPointKind();
+                boolean nextEntryPoint = isInboundController || current.isEntryPoint();
+                IndexedMethod updated = current.withHttpRoute(resolvedRoute, nextEntryPoint, nextKind);
+                methodsById.put(current.id(), updated);
+                replaceInTypeList(methodsByTypeFqn, current.declaringTypeFqn(), updated);
+            }
+        }
+
+        // Also expand ${...} placeholders in Kotlin HTTP routes if any
+        for (IndexedMethod current : new ArrayList<>(methodsById.values())) {
+            if (current.filePath().endsWith(".kt") && current.httpRoute() != null && current.httpRoute().contains("${")) {
+                String expanded = projectProperties.resolvePlaceholders(current.httpRoute());
+                if (!expanded.equals(current.httpRoute())) {
+                    IndexedMethod updated = current.withHttpRoute(expanded, current.isEntryPoint(), current.entryPointKind());
+                    methodsById.put(current.id(), updated);
+                    replaceInTypeList(methodsByTypeFqn, current.declaringTypeFqn(), updated);
+                }
+            }
+        }
+    }
+
     private String extractHttpRoute(
             TypeDeclaration<?> declaringType,
             List<String> typeAnnotations,
             MethodDeclaration methodDecl
+    ) {
+        return extractHttpRoute(declaringType, typeAnnotations, methodDecl, null, null, null);
+    }
+
+    private String extractHttpRoute(
+            TypeDeclaration<?> declaringType,
+            List<String> typeAnnotations,
+            MethodDeclaration methodDecl,
+            ConstantStringResolver constantResolver,
+            CompilationUnit cu,
+            String declaringTypeFqn
     ) {
         boolean isController = typeAnnotations.stream().anyMatch(CONTROLLER_ANNOTATIONS::contains);
         boolean isFeignClient = typeAnnotations.contains("FeignClient");
@@ -2056,15 +2141,15 @@ public class JavaProjectIndexer {
         String basePath = declaringType.getAnnotations().stream()
                 .filter(a -> {
                     String n = a.getName().getIdentifier();
-                    return "RequestMapping".equals(n) || "HttpExchange".equals(n);
+                    return "RequestMapping".equals(n) || "HttpExchange".equals(n) || "Path".equals(n);
                 })
                 .findFirst()
-                .map(this::extractMappingPath)
+                .map(a -> extractMappingPath(a, constantResolver, cu, declaringTypeFqn))
                 .orElse("");
 
         if (basePath.isEmpty() && isFeignClient) {
             basePath = findAnnotation(declaringType.getAnnotations(), "FeignClient")
-                    .map(a -> extractAnnotationStringAttr(a, "path"))
+                    .map(a -> extractAnnotationPathAttr(a, "path", constantResolver, cu, declaringTypeFqn))
                     .orElse("");
             if (basePath == null) {
                 basePath = "";
@@ -2078,7 +2163,7 @@ public class JavaProjectIndexer {
                 httpMethod = HTTP_EXCHANGE_METHODS.get(annName);
             }
             if (httpMethod != null) {
-                String methodPath = extractMappingPath(annotation);
+                String methodPath = extractMappingPath(annotation, constantResolver, cu, declaringTypeFqn);
                 String combined = joinHttpPaths(basePath, methodPath);
                 return httpMethod + " " + combined;
             }
@@ -2087,15 +2172,37 @@ public class JavaProjectIndexer {
         return null;
     }
 
-    private String extractMappingPath(AnnotationExpr annotation) {
+    private String extractAnnotationPathAttr(
+            AnnotationExpr annotation,
+            String attrName,
+            ConstantStringResolver constantResolver,
+            CompilationUnit cu,
+            String declaringTypeFqn
+    ) {
+        if (annotation instanceof NormalAnnotationExpr normal) {
+            for (MemberValuePair pair : normal.getPairs()) {
+                if (attrName.equals(pair.getNameAsString())) {
+                    return extractFirstString(pair.getValue(), constantResolver, cu, declaringTypeFqn).orElse("");
+                }
+            }
+        }
+        return "";
+    }
+
+    private String extractMappingPath(
+            AnnotationExpr annotation,
+            ConstantStringResolver constantResolver,
+            CompilationUnit cu,
+            String declaringTypeFqn
+    ) {
         if (annotation instanceof SingleMemberAnnotationExpr single) {
-            return extractFirstString(single.getMemberValue()).orElse("");
+            return extractFirstString(single.getMemberValue(), constantResolver, cu, declaringTypeFqn).orElse("");
         }
         if (annotation instanceof NormalAnnotationExpr normal) {
             for (MemberValuePair pair : normal.getPairs()) {
                 String key = pair.getNameAsString();
                 if ("value".equals(key) || "path".equals(key) || "url".equals(key)) {
-                    Optional<String> extracted = extractFirstString(pair.getValue());
+                    Optional<String> extracted = extractFirstString(pair.getValue(), constantResolver, cu, declaringTypeFqn);
                     if (extracted.isPresent()) {
                         return extracted.get();
                     }
@@ -2106,11 +2213,26 @@ public class JavaProjectIndexer {
     }
 
     private Optional<String> extractFirstString(Expression expr) {
+        return extractFirstString(expr, null, null, null);
+    }
+
+    private Optional<String> extractFirstString(
+            Expression expr,
+            ConstantStringResolver constantResolver,
+            CompilationUnit cu,
+            String declaringTypeFqn
+    ) {
+        if (constantResolver != null) {
+            Optional<String> resolved = constantResolver.resolveExpression(expr, cu, declaringTypeFqn);
+            if (resolved.isPresent()) {
+                return resolved;
+            }
+        }
         if (expr instanceof StringLiteralExpr literal) {
             return Optional.of(literal.asString());
         }
         if (expr instanceof ArrayInitializerExpr array && !array.getValues().isEmpty()) {
-            return extractFirstString(array.getValues().get(0));
+            return extractFirstString(array.getValues().get(0), constantResolver, cu, declaringTypeFqn);
         }
         return Optional.empty();
     }

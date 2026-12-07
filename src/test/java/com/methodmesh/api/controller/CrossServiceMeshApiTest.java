@@ -153,4 +153,140 @@ class CrossServiceMeshApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.impactedEntryPoints[*].id", hasItem("com.acme.orders.OrderController#create(String)")));
     }
+
+    @Test
+    void linksCustomApiClientPropertiesAndNestedControllerConstantsAcrossServices(@TempDir Path tempDir) throws Exception {
+        // Client service: gateway-service (uses apiClient.getConnection + application.properties + application.yml)
+        Path gatewayRepo = tempDir.resolve("gateway-service");
+        Path gatewayPkg = gatewayRepo.resolve("src/main/java/com/company/gateway");
+        Path gatewayRes = gatewayRepo.resolve("src/main/resources");
+        Files.createDirectories(gatewayPkg);
+        Files.createDirectories(gatewayRes);
+
+        Files.writeString(gatewayRes.resolve("application.properties"), """
+                apiclient.api.transaction.token=AQUI_VAI_O_TOKEN
+                apiclient.api.transaction.version=v1/
+                apiclient.api.transaction.url=https://urldaapi.com
+                apiclient.api.transaction.path.financial_cycle=financial_cycles/
+                apiclient.api.ledger.version=v1/
+                apiclient.api.ledger.path=ledger_entries/
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(gatewayRes.resolve("application.yml"), """
+                app:
+                  kafka:
+                    cycle-topic: financial.cycle.closed
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(gatewayPkg.resolve("CycleGatewayService.java"), """
+                package com.company.gateway;
+                @Service
+                public class CycleGatewayService {
+                    private final ApiClient apiClient;
+                    private final KafkaTemplate<String, String> kafkaTemplate;
+
+                    public CycleGatewayService(ApiClient apiClient, KafkaTemplate<String, String> kafkaTemplate) {
+                        this.apiClient = apiClient;
+                        this.kafkaTemplate = kafkaTemplate;
+                    }
+
+                    public Object fetchCycles(Object params) {
+                        ApiClientConnection connection = apiClient.getConnection("transaction.financial_cycle");
+                        return connection.getAll(Object.class, params);
+                    }
+
+                    public Object createLedger(Object payload) {
+                        ApiClientConnection ledgerConn = apiClient.getConnection("ledger");
+                        kafkaTemplate.send("financial.cycle.closed", "id-1");
+                        return ledgerConn.post(payload);
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        // Server service: transaction-service (uses nested CONSTANTS.CONTROLLER + @RequestMapping + @GetMapping/@Post + YAML Kafka)
+        Path txRepo = tempDir.resolve("transaction-service");
+        Path txPkg = txRepo.resolve("src/main/java/com/company/tx");
+        Files.createDirectories(txPkg);
+
+        Files.writeString(txPkg.resolve("CONSTANTS.java"), """
+                package com.company.tx;
+                public interface CONSTANTS {
+                    interface CONTROLLER {
+                        String V1 = "/v1";
+                        String FINANCIAL_CYCLE = "/financial_cycles";
+                        String LEDGER = "/ledger_entries";
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(txPkg.resolve("FinancialCycleController.java"), """
+                package com.company.tx;
+                @RestController
+                @RequestMapping(CONSTANTS.CONTROLLER.V1)
+                public class FinancialCycleController {
+                    @GetMapping(path = CONSTANTS.CONTROLLER.FINANCIAL_CYCLE)
+                    public String listCycles() {
+                        return "ok";
+                    }
+
+                    @PostMapping(path = CONSTANTS.CONTROLLER.FINANCIAL_CYCLE)
+                    public String createCycle() {
+                        return "created";
+                    }
+
+                    @Post(path = CONSTANTS.CONTROLLER.LEDGER)
+                    public String createLedgerEntry() {
+                        return "ledger";
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(txPkg.resolve("CycleClosedListener.java"), """
+                package com.company.tx;
+                @Component
+                public class CycleClosedListener {
+                    @KafkaListener(topics = "${app.kafka.cycle-topic}")
+                    public void onCycleClosed(String id) {
+                        System.out.println(id);
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        mockMvc.perform(post("/api/project/load")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "projectPath", gatewayRepo.toString(),
+                                "additionalProjectPaths", List.of(txRepo.toString())
+                        ))))
+                .andExpect(status().isOk());
+
+        // 1. Controller routes with CONSTANTS.CONTROLLER.* are fully resolved
+        mockMvc.perform(get("/api/methods").param("id", "com.company.tx.FinancialCycleController#listCycles()"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.httpRoute").value("GET /v1/financial_cycles"))
+                .andExpect(jsonPath("$.isEntryPoint").value(true));
+
+        mockMvc.perform(get("/api/methods").param("id", "com.company.tx.FinancialCycleController#createLedgerEntry()"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.httpRoute").value("POST /v1/ledger_entries"))
+                .andExpect(jsonPath("$.isEntryPoint").value(true));
+
+        // 2. apiClient.getConnection("transaction.financial_cycle") + connection.getAll(...) links specifically to GET listCycles()
+        mockMvc.perform(get("/api/methods").param("id", "com.company.gateway.CycleGatewayService#fetchCycles(Object)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'getAll')].resolutionKind", hasItem("CROSS_SERVICE")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'getAll')].targetMethodId",
+                        hasItem("com.company.tx.FinancialCycleController#listCycles()")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'getConnection')].targetMethodId",
+                        hasItem("com.company.tx.FinancialCycleController#listCycles()")));
+
+        // 3. Single-segment key apiClient.getConnection("ledger") + ledgerConn.post(...) + YAML ${app.kafka.cycle-topic}
+        mockMvc.perform(get("/api/methods").param("id", "com.company.gateway.CycleGatewayService#createLedger(Object)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'post')].resolutionKind", hasItem("CROSS_SERVICE")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'post')].targetMethodId",
+                        hasItem("com.company.tx.FinancialCycleController#createLedgerEntry()")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'send')].targetMethodId",
+                        hasItem("com.company.tx.CycleClosedListener#onCycleClosed(String)")));
+    }
 }
