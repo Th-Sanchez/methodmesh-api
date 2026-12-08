@@ -23,6 +23,7 @@ import com.github.javaparser.ast.expr.ArrayInitializerExpr;
 import com.github.javaparser.ast.expr.BooleanLiteralExpr;
 import com.github.javaparser.ast.expr.ClassExpr;
 import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.FieldAccessExpr;
 import com.github.javaparser.ast.expr.MemberValuePair;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.MethodReferenceExpr;
@@ -31,6 +32,7 @@ import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.SingleMemberAnnotationExpr;
 import com.github.javaparser.ast.expr.StringLiteralExpr;
 import com.github.javaparser.ast.expr.SuperExpr;
+import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import com.github.javaparser.resolution.declarations.ResolvedConstructorDeclaration;
@@ -565,7 +567,8 @@ public class JavaProjectIndexer {
                                 methodsByTypeFqn,
                                 typeHierarchy,
                                 abstractMethodIds,
-                                eventListenersByTypeFqn
+                                eventListenersByTypeFqn,
+                                dependencyResolver
                         );
 
                 nextResolvedCalls.put(parsed.methodId(), outgoingCalls);
@@ -1100,7 +1103,8 @@ public class JavaProjectIndexer {
             Map<String, List<IndexedMethod>> methodsByTypeFqn,
             TypeHierarchyIndex typeHierarchy,
             Set<String> abstractMethodIds,
-            Map<String, List<IndexedMethod>> eventListenersByTypeFqn
+            Map<String, List<IndexedMethod>> eventListenersByTypeFqn,
+            DependencyArtifactResolver dependencyResolver
     ) {
         Optional<? extends Node> bodyOpt = getCallableBody(parsed.callable());
         if (bodyOpt.isEmpty()) {
@@ -1129,7 +1133,8 @@ public class JavaProjectIndexer {
                     methodsByTypeFqn,
                     typeHierarchy,
                     abstractMethodIds,
-                    eventListenersByTypeFqn
+                    eventListenersByTypeFqn,
+                    dependencyResolver
             ));
         }
 
@@ -1208,7 +1213,8 @@ public class JavaProjectIndexer {
             Map<String, List<IndexedMethod>> methodsByTypeFqn,
             TypeHierarchyIndex typeHierarchy,
             Set<String> abstractMethodIds,
-            Map<String, List<IndexedMethod>> eventListenersByTypeFqn
+            Map<String, List<IndexedMethod>> eventListenersByTypeFqn,
+            DependencyArtifactResolver dependencyResolver
     ) {
         String methodName = callExpr.getNameAsString();
         String expression = callExpr.toString();
@@ -1294,7 +1300,13 @@ public class JavaProjectIndexer {
                 );
             }
 
-            Optional<String> externalTargetId = tryInferExternalCallTargetId(callExpr, parsed);
+            Optional<String> externalTargetId = tryInferExternalCallTargetId(
+                    callExpr,
+                    parsed,
+                    typeContextsByFqn,
+                    dependencyResolver,
+                    0
+            );
             if (externalTargetId.isPresent()) {
                 return new RawCall(
                         loc,
@@ -2435,31 +2447,96 @@ public class JavaProjectIndexer {
         return rel.isEmpty() ? "." : rel;
     }
 
-    private Optional<String> tryInferExternalCallTargetId(MethodCallExpr callExpr, ParsedCallable parsed) {
+    private Optional<String> tryInferExternalCallTargetId(
+            MethodCallExpr callExpr,
+            ParsedCallable parsed,
+            Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn,
+            DependencyArtifactResolver dependencyResolver,
+            int chainDepth
+    ) {
+        if (chainDepth > 4) {
+            return Optional.empty();
+        }
         String methodName = callExpr.getNameAsString();
         CompilationUnit cu = parsed.typeContext().compilationUnit();
         String packageName = cu.getPackageDeclaration().map(pd -> pd.getNameAsString()).orElse("");
         int argCount = callExpr.getArguments().size();
         String placeholderSig = buildPlaceholderSignature(methodName, argCount);
 
-        // 1. super.method(...) -> resolve superclass FQN from imports/package
+        // 1. super.method(...) -> resolve superclass FQN from imports/wildcards/package
         if (callExpr.getScope().isPresent() && callExpr.getScope().get() instanceof SuperExpr) {
-            TypeDeclaration<?> td = parsed.typeContext().typeDecl();
-            if (td instanceof ClassOrInterfaceDeclaration cid && !cid.getExtendedTypes().isEmpty()) {
-                String superName = cid.getExtendedTypes().get(0).getNameWithScope();
-                String superFqn = resolveExternalTypeFqnFromCu(superName, cu, packageName);
-                if (superFqn != null && !DependencyArtifactResolver.isJdkOrStdlibFqn(superFqn)) {
-                    return Optional.of(superFqn + "#" + placeholderSig);
+            String superFqn = resolveDeclaredSuperFqn(parsed.typeContext().typeDecl(), cu, packageName, dependencyResolver);
+            if (superFqn != null && !DependencyArtifactResolver.isJdkOrStdlibFqn(superFqn)) {
+                return Optional.of(superFqn + "#" + placeholderSig);
+            }
+            return Optional.empty();
+        }
+
+        // 2. Unqualified inherited call: search(filter) without 'super.' when declared in an external superclass
+        if (callExpr.getScope().isEmpty() && dependencyResolver != null) {
+            Optional<String> externalSuperFqn = findExternalSuperclassOwner(
+                    parsed.typeContext(),
+                    typeContextsByFqn,
+                    dependencyResolver
+            );
+            if (externalSuperFqn.isPresent()) {
+                Optional<DependencyArtifactResolver.ExternalMethodMetadata> extMethod =
+                        dependencyResolver.resolveExternalMethodMetadata(externalSuperFqn.get(), methodName, argCount);
+                if (extMethod.isPresent()) {
+                    return Optional.of(externalSuperFqn.get() + "#" + extMethod.get().signature());
                 }
+            }
+            return Optional.empty();
+        }
+
+        // 3. scopeVar.method(...) or this.scopeVar.method(...) or ExternalClass.staticMethod(...)
+        String varOrClassName = null;
+        if (callExpr.getScope().isPresent()) {
+            Expression scope = callExpr.getScope().get();
+            if (scope instanceof NameExpr scopeVar) {
+                varOrClassName = scopeVar.getNameAsString();
+            } else if (scope instanceof FieldAccessExpr fa && fa.getScope() instanceof ThisExpr) {
+                varOrClassName = fa.getNameAsString();
+            } else if (scope instanceof MethodCallExpr chainedCall && dependencyResolver != null) {
+                // 4. Chained external call: apiClient.getConnection("merchant").get(slug, Merchant.class)
+                Optional<String> innerTarget = tryInferExternalCallTargetId(
+                        chainedCall, parsed, typeContextsByFqn, dependencyResolver, chainDepth + 1
+                );
+                if (innerTarget.isPresent() && innerTarget.get().contains("#")) {
+                    String innerOwner = innerTarget.get().substring(0, innerTarget.get().indexOf('#'));
+                    Optional<DependencyArtifactResolver.ExternalMethodMetadata> innerMeta =
+                            dependencyResolver.resolveExternalMethodMetadata(
+                                    innerOwner, chainedCall.getNameAsString(), chainedCall.getArguments().size()
+                            );
+                    if (innerMeta.isPresent()) {
+                        String retFqn = innerMeta.get().returnTypeFqn();
+                        if (retFqn != null && !retFqn.isBlank() && !DependencyArtifactResolver.isJdkOrStdlibFqn(retFqn)) {
+                            return Optional.of(retFqn + "#" + placeholderSig);
+                        }
+                    }
+                }
+                return Optional.empty();
             }
         }
 
-        // 2. scopeVar.method(...) where scopeVar is a field/parameter/local variable typed by an external imported class
-        if (callExpr.getScope().isPresent() && callExpr.getScope().get() instanceof NameExpr scopeVar) {
-            String varName = scopeVar.getNameAsString();
-            Optional<String> rawTypeName = findDeclaredVarTypeName(varName, parsed.typeContext().typeDecl(), parsed.callable());
-            if (rawTypeName.isPresent()) {
-                String externalFqn = resolveExternalTypeFqnFromCu(rawTypeName.get(), cu, packageName);
+        if (varOrClassName != null) {
+            Optional<String> resolvedTypeFqn = findDeclaredOrInheritedVarTypeFqn(
+                    varOrClassName,
+                    parsed,
+                    typeContextsByFqn,
+                    dependencyResolver,
+                    chainDepth
+            );
+            if (resolvedTypeFqn.isPresent()) {
+                String externalFqn = resolvedTypeFqn.get();
+                if (!DependencyArtifactResolver.isJdkOrStdlibFqn(externalFqn)) {
+                    return Optional.of(externalFqn + "#" + placeholderSig);
+                }
+                return Optional.empty();
+            }
+            // Static call on external class: ExternalClass.staticMethod(...)
+            if (!varOrClassName.isEmpty() && Character.isUpperCase(varOrClassName.charAt(0))) {
+                String externalFqn = resolveExternalTypeFqnFromCu(varOrClassName, cu, packageName, dependencyResolver);
                 if (externalFqn != null && !DependencyArtifactResolver.isJdkOrStdlibFqn(externalFqn)) {
                     return Optional.of(externalFqn + "#" + placeholderSig);
                 }
@@ -2469,37 +2546,139 @@ public class JavaProjectIndexer {
         return Optional.empty();
     }
 
-    private Optional<String> findDeclaredVarTypeName(
+    private Optional<String> findDeclaredOrInheritedVarTypeFqn(
             String varName,
-            TypeDeclaration<?> typeDecl,
-            CallableDeclaration<?> callable
+            ParsedCallable parsed,
+            Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn,
+            DependencyArtifactResolver dependencyResolver,
+            int chainDepth
     ) {
-        for (Parameter p : callable.getParameters()) {
+        CompilationUnit cu = parsed.typeContext().compilationUnit();
+        String packageName = cu.getPackageDeclaration().map(pd -> pd.getNameAsString()).orElse("");
+
+        // A. Parameters of current callable
+        for (Parameter p : parsed.callable().getParameters()) {
             if (p.getNameAsString().equals(varName)) {
-                return Optional.of(SignatureUtils.normalizeTypeName(p.getType().asString()));
+                String raw = SignatureUtils.normalizeTypeName(p.getType().asString());
+                return Optional.ofNullable(resolveExternalTypeFqnFromCu(raw, cu, packageName, dependencyResolver));
             }
         }
-        for (var member : typeDecl.getMembers()) {
-            if (member instanceof FieldDeclaration fd) {
-                for (VariableDeclarator vd : fd.getVariables()) {
-                    if (vd.getNameAsString().equals(varName)) {
-                        return Optional.of(SignatureUtils.normalizeTypeName(vd.getType().asString()));
-                    }
-                }
-            }
-        }
-        Optional<? extends Node> bodyOpt = getCallableBody(callable);
+
+        // B. Local variables in current callable (including 'var x = external.call(...)')
+        Optional<? extends Node> bodyOpt = getCallableBody(parsed.callable());
         if (bodyOpt.isPresent()) {
             for (VariableDeclarator vd : bodyOpt.get().findAll(VariableDeclarator.class)) {
                 if (vd.getNameAsString().equals(varName)) {
-                    String t = SignatureUtils.normalizeTypeName(vd.getType().asString());
-                    if (!"var".equals(t)) {
-                        return Optional.of(t);
+                    String raw = SignatureUtils.normalizeTypeName(vd.getType().asString());
+                    if (!"var".equals(raw)) {
+                        return Optional.ofNullable(resolveExternalTypeFqnFromCu(raw, cu, packageName, dependencyResolver));
+                    }
+                    if (dependencyResolver != null && vd.getInitializer().isPresent()
+                            && vd.getInitializer().get() instanceof MethodCallExpr initCall) {
+                        Optional<String> initTarget = tryInferExternalCallTargetId(
+                                initCall, parsed, typeContextsByFqn, dependencyResolver, chainDepth + 1
+                        );
+                        if (initTarget.isPresent() && initTarget.get().contains("#")) {
+                            String ownerFqn = initTarget.get().substring(0, initTarget.get().indexOf('#'));
+                            Optional<DependencyArtifactResolver.ExternalMethodMetadata> meta =
+                                    dependencyResolver.resolveExternalMethodMetadata(
+                                            ownerFqn, initCall.getNameAsString(), initCall.getArguments().size()
+                                    );
+                            if (meta.isPresent() && meta.get().returnTypeFqn() != null && !meta.get().returnTypeFqn().isBlank()) {
+                                return Optional.of(meta.get().returnTypeFqn());
+                            }
+                        }
                     }
                 }
             }
         }
+
+        // C. Fields in current class and superclass chain (both project superclasses and external dependency superclasses!)
+        FallbackCallResolver.TypeContext cursorCtx = parsed.typeContext();
+        String cursorExternalFqn = null;
+        Set<String> visitedTypes = new HashSet<>();
+
+        while (cursorCtx != null && visitedTypes.add(cursorCtx.fqn())) {
+            CompilationUnit cursorCu = cursorCtx.compilationUnit();
+            String cursorPkg = cursorCu.getPackageDeclaration().map(pd -> pd.getNameAsString()).orElse("");
+            for (var member : cursorCtx.typeDecl().getMembers()) {
+                if (member instanceof FieldDeclaration fd) {
+                    for (VariableDeclarator vd : fd.getVariables()) {
+                        if (vd.getNameAsString().equals(varName)) {
+                            String raw = SignatureUtils.normalizeTypeName(vd.getType().asString());
+                            return Optional.ofNullable(resolveExternalTypeFqnFromCu(raw, cursorCu, cursorPkg, dependencyResolver));
+                        }
+                    }
+                }
+            }
+            String superFqn = resolveDeclaredSuperFqn(cursorCtx.typeDecl(), cursorCu, cursorPkg, dependencyResolver);
+            if (superFqn == null) {
+                cursorCtx = null;
+                break;
+            }
+            FallbackCallResolver.TypeContext nextLocal = typeContextsByFqn.get(superFqn);
+            if (nextLocal != null) {
+                cursorCtx = nextLocal;
+            } else {
+                cursorExternalFqn = superFqn;
+                cursorCtx = null;
+            }
+        }
+
+        // Walk external superclass chain via DependencyArtifactResolver (e.g. protected ApiClient apiClient in apicore!)
+        while (cursorExternalFqn != null && !cursorExternalFqn.isBlank()
+                && dependencyResolver != null && visitedTypes.add(cursorExternalFqn)) {
+            Optional<DependencyArtifactResolver.ExternalTypeMetadata> extOpt =
+                    dependencyResolver.resolveExternalType(cursorExternalFqn);
+            if (extOpt.isEmpty()) {
+                break;
+            }
+            DependencyArtifactResolver.ExternalTypeMetadata ext = extOpt.get();
+            String fieldFqn = ext.fieldTypesByName().get(varName);
+            if (fieldFqn != null && !fieldFqn.isBlank()) {
+                return Optional.of(fieldFqn);
+            }
+            cursorExternalFqn = ext.superClassFqn();
+        }
+
         return Optional.empty();
+    }
+
+    private Optional<String> findExternalSuperclassOwner(
+            FallbackCallResolver.TypeContext startCtx,
+            Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn,
+            DependencyArtifactResolver dependencyResolver
+    ) {
+        FallbackCallResolver.TypeContext cursorCtx = startCtx;
+        Set<String> visited = new HashSet<>();
+        while (cursorCtx != null && visited.add(cursorCtx.fqn())) {
+            CompilationUnit cursorCu = cursorCtx.compilationUnit();
+            String cursorPkg = cursorCu.getPackageDeclaration().map(pd -> pd.getNameAsString()).orElse("");
+            String superFqn = resolveDeclaredSuperFqn(cursorCtx.typeDecl(), cursorCu, cursorPkg, dependencyResolver);
+            if (superFqn == null || DependencyArtifactResolver.isJdkOrStdlibFqn(superFqn)) {
+                return Optional.empty();
+            }
+            FallbackCallResolver.TypeContext localSuper = typeContextsByFqn.get(superFqn);
+            if (localSuper != null) {
+                cursorCtx = localSuper;
+            } else {
+                return Optional.of(superFqn);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static String resolveDeclaredSuperFqn(
+            TypeDeclaration<?> td,
+            CompilationUnit cu,
+            String packageName,
+            DependencyArtifactResolver dependencyResolver
+    ) {
+        if (td instanceof ClassOrInterfaceDeclaration cid && !cid.getExtendedTypes().isEmpty()) {
+            String superName = cid.getExtendedTypes().get(0).getNameWithScope();
+            return resolveExternalTypeFqnFromCu(superName, cu, packageName, dependencyResolver);
+        }
+        return null;
     }
 
     private static String buildPlaceholderSignature(String methodName, int argCount) {
@@ -2513,7 +2692,12 @@ public class JavaProjectIndexer {
         return methodName + "(" + String.join(", ", args) + ")";
     }
 
-    private static String resolveExternalTypeFqnFromCu(String rawTypeName, CompilationUnit cu, String packageName) {
+    private static String resolveExternalTypeFqnFromCu(
+            String rawTypeName,
+            CompilationUnit cu,
+            String packageName,
+            DependencyArtifactResolver dependencyResolver
+    ) {
         if (rawTypeName == null || rawTypeName.isBlank()) {
             return null;
         }
@@ -2524,11 +2708,24 @@ public class JavaProjectIndexer {
         if (clean.contains(".")) {
             return clean;
         }
+        // 1. Explicit non-static single-type imports
         for (var imp : cu.getImports()) {
             if (!imp.isStatic() && !imp.isAsterisk()) {
                 String impName = imp.getNameAsString();
                 if (impName.endsWith("." + clean)) {
                     return impName;
+                }
+            }
+        }
+        // 2. Wildcard imports (e.g. import com.corp.apiclient.*;) verified against local dependency JARs
+        if (dependencyResolver != null) {
+            for (var imp : cu.getImports()) {
+                if (!imp.isStatic() && imp.isAsterisk()) {
+                    String candidate = imp.getNameAsString() + "." + clean;
+                    if (!DependencyArtifactResolver.isJdkOrStdlibFqn(candidate)
+                            && dependencyResolver.resolveExternalType(candidate).isPresent()) {
+                        return candidate;
+                    }
                 }
             }
         }
@@ -2576,7 +2773,7 @@ public class JavaProjectIndexer {
             String packageName = ctx.compilationUnit().getPackageDeclaration()
                     .map(pd -> pd.getNameAsString())
                     .orElse("");
-            String cursorSuperFqn = resolveExternalTypeFqnFromCu(type.superClass(), ctx.compilationUnit(), packageName);
+            String cursorSuperFqn = resolveExternalTypeFqnFromCu(type.superClass(), ctx.compilationUnit(), packageName, dependencyResolver);
             Set<String> visitedSupers = new HashSet<>();
 
             while (cursorSuperFqn != null && !cursorSuperFqn.isBlank() && visitedSupers.add(cursorSuperFqn)) {
@@ -2633,7 +2830,7 @@ public class JavaProjectIndexer {
                             ? superCtx.compilationUnit().getPackageDeclaration().map(pd -> pd.getNameAsString()).orElse("")
                             : superType.packageName();
                     cursorSuperFqn = superType.superClass() != null && superCtx != null
-                            ? resolveExternalTypeFqnFromCu(superType.superClass(), superCtx.compilationUnit(), superPkg)
+                            ? resolveExternalTypeFqnFromCu(superType.superClass(), superCtx.compilationUnit(), superPkg, dependencyResolver)
                             : null;
                     continue;
                 }

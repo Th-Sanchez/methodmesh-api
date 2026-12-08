@@ -13,10 +13,13 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -317,6 +320,342 @@ class DependencyInheritanceAndTrivialAccessorsTest {
                 .andExpect(jsonPath("$.isReadOnly").value(true))
                 .andExpect(jsonPath("$.externalArtifact").value("crud-core-1.0.0-sources.jar"))
                 .andExpect(jsonPath("$.methodName").value("search"));
+    }
+
+    @Test
+    void resolvesParentPomTransitiveBinaryJarsWithAsmBomWildcardsAndInheritedFields(@TempDir Path tempDir)
+            throws Exception {
+        // Reproduces real enterprise hierarchy:
+        //   Api Settlement --(parent)--> lib apicore --(dep via BOM)--> lib apiclient & crud-core
+        // With ONLY compiled binary .jar files (NO -sources.jar), wildcard imports, inherited protected field,
+        // super-interface method inheritance, and unqualified inherited calls.
+        Path fakeM2 = tempDir.resolve("m2-repo");
+        System.setProperty("methodmesh.m2.repo", fakeM2.toString());
+
+        // 1. BOM POM: com.corp.platform:platform-bom:1.0.0
+        Path bomDir = fakeM2.resolve("com/corp/platform/platform-bom/1.0.0");
+        Files.createDirectories(bomDir);
+        Files.writeString(bomDir.resolve("platform-bom-1.0.0.pom"), """
+                <project>
+                  <groupId>com.corp.platform</groupId>
+                  <artifactId>platform-bom</artifactId>
+                  <version>1.0.0</version>
+                  <packaging>pom</packaging>
+                  <dependencyManagement>
+                    <dependencies>
+                      <dependency>
+                        <groupId>com.corp.platform</groupId>
+                        <artifactId>apiclient</artifactId>
+                        <version>1.2.0</version>
+                      </dependency>
+                      <dependency>
+                        <groupId>com.corp.platform</groupId>
+                        <artifactId>crud-core</artifactId>
+                        <version>1.0.0</version>
+                      </dependency>
+                    </dependencies>
+                  </dependencyManagement>
+                </project>
+                """, StandardCharsets.UTF_8);
+
+        // 2. Compiled binary JAR (NO -sources.jar): com.corp.platform:apiclient:1.2.0
+        Path apiClientDir = fakeM2.resolve("com/corp/platform/apiclient/1.2.0");
+        Files.createDirectories(apiClientDir);
+        Path apiClientJar = apiClientDir.resolve("apiclient-1.2.0.jar");
+        compileToBinaryJar(
+                tempDir.resolve("build-apiclient"),
+                apiClientJar,
+                List.of(),
+                Map.of(
+                        "com/corp/apiclient/BaseConnection.java", """
+                                package com.corp.apiclient;
+                                public interface BaseConnection {
+                                    <T> T get(String id, Class<T> responseType);
+                                }
+                                """,
+                        "com/corp/apiclient/ApiClientConnection.java", """
+                                package com.corp.apiclient;
+                                public interface ApiClientConnection extends BaseConnection {
+                                }
+                                """,
+                        "com/corp/apiclient/ApiClient.java", """
+                                package com.corp.apiclient;
+                                public class ApiClient {
+                                    public ApiClientConnection getConnection(String serviceKey) {
+                                        return null;
+                                    }
+                                }
+                                """
+                )
+        );
+
+        // 3. Compiled binary JAR (NO -sources.jar): com.corp.platform:crud-core:1.0.0 with Spring @GetMapping bytecode
+        Path crudCoreDir = fakeM2.resolve("com/corp/platform/crud-core/1.0.0");
+        Files.createDirectories(crudCoreDir);
+        Path crudCoreJar = crudCoreDir.resolve("crud-core-1.0.0.jar");
+        compileToBinaryJar(
+                tempDir.resolve("build-crudcore"),
+                crudCoreJar,
+                List.of(),
+                Map.of(
+                        "com/corp/crud/AbstractCrudController.java", """
+                                package com.corp.crud;
+                                import org.springframework.web.bind.annotation.GetMapping;
+                                public abstract class AbstractCrudController<T> {
+                                    @GetMapping("/{slug}")
+                                    public T getBySlug(String slug) {
+                                        return null;
+                                    }
+                                }
+                                """
+                )
+        );
+
+        // 4. Parent lib POM + compiled binary JAR: com.corp.platform:apicore:2.0.0
+        //    Has <dependencyManagement> importing platform-bom + declares apiclient & crud-core WITHOUT versions
+        Path apiCoreDir = fakeM2.resolve("com/corp/platform/apicore/2.0.0");
+        Files.createDirectories(apiCoreDir);
+        Files.writeString(apiCoreDir.resolve("apicore-2.0.0.pom"), """
+                <project>
+                  <groupId>com.corp.platform</groupId>
+                  <artifactId>apicore</artifactId>
+                  <version>2.0.0</version>
+                  <properties>
+                    <bom.version>1.0.0</bom.version>
+                  </properties>
+                  <dependencyManagement>
+                    <dependencies>
+                      <dependency>
+                        <groupId>com.corp.platform</groupId>
+                        <artifactId>platform-bom</artifactId>
+                        <version>${bom.version}</version>
+                        <type>pom</type>
+                        <scope>import</scope>
+                      </dependency>
+                    </dependencies>
+                  </dependencyManagement>
+                  <dependencies>
+                    <dependency>
+                      <groupId>com.corp.platform</groupId>
+                      <artifactId>apiclient</artifactId>
+                    </dependency>
+                    <dependency>
+                      <groupId>com.corp.platform</groupId>
+                      <artifactId>crud-core</artifactId>
+                    </dependency>
+                  </dependencies>
+                </project>
+                """, StandardCharsets.UTF_8);
+
+        Path apiCoreJar = apiCoreDir.resolve("apicore-2.0.0.jar");
+        compileToBinaryJar(
+                tempDir.resolve("build-apicore"),
+                apiCoreJar,
+                List.of(apiClientJar),
+                Map.of(
+                        "com/corp/apicore/BaseApiService.java", """
+                                package com.corp.apicore;
+                                import com.corp.apiclient.ApiClient;
+                                public abstract class BaseApiService {
+                                    protected ApiClient apiClient;
+                                    public Object search(String filter) {
+                                        return apiClient.getConnection("search");
+                                    }
+                                }
+                                """
+                )
+        );
+
+        // 5. Service 1: api-settlement (ONLY declares <parent> apicore:2.0.0 — NO direct apiclient dependency!)
+        Path settlementRepo = tempDir.resolve("api-settlement");
+        Path settlementPkg = settlementRepo.resolve("src/main/java/com/acme/settlement");
+        Path settlementRes = settlementRepo.resolve("src/main/resources");
+        Files.createDirectories(settlementPkg);
+        Files.createDirectories(settlementRes);
+
+        Files.writeString(settlementRepo.resolve("pom.xml"), """
+                <project>
+                  <parent>
+                    <groupId>com.corp.platform</groupId>
+                    <artifactId>apicore</artifactId>
+                    <version>2.0.0</version>
+                  </parent>
+                  <artifactId>api-settlement</artifactId>
+                </project>
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(settlementRes.resolve("application.properties"), """
+                apiclient.api.merchant.url=https://merchant.internal
+                apiclient.api.merchant.version=v1/
+                apiclient.api.merchant.path=merchants/
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(settlementPkg.resolve("SettlementService.java"), """
+                package com.acme.settlement;
+                import com.corp.apicore.BaseApiService;
+                import com.corp.apiclient.*;
+
+                @Service
+                public class SettlementService extends BaseApiService {
+                    public Object findBySlug(String slugMerchant) {
+                        ApiClientConnection connection = apiClient.getConnection("merchant");
+                        return connection.get(slugMerchant, Object.class);
+                    }
+
+                    public Object runSearch(String query) {
+                        return search(query);
+                    }
+                }
+                """, StandardCharsets.UTF_8);
+
+        // 6. Service 2: api-merchant (ALSO only declares <parent> apicore:2.0.0)
+        Path merchantRepo = tempDir.resolve("api-merchant");
+        Path merchantPkg = merchantRepo.resolve("src/main/java/com/acme/merchant");
+        Files.createDirectories(merchantPkg);
+
+        Files.writeString(merchantRepo.resolve("pom.xml"), """
+                <project>
+                  <parent>
+                    <groupId>com.corp.platform</groupId>
+                    <artifactId>apicore</artifactId>
+                    <version>2.0.0</version>
+                  </parent>
+                  <artifactId>api-merchant</artifactId>
+                </project>
+                """, StandardCharsets.UTF_8);
+
+        Files.writeString(merchantPkg.resolve("MerchantController.java"), """
+                package com.acme.merchant;
+                import com.corp.crud.*;
+
+                @RestController
+                @RequestMapping("/v1/merchants")
+                public class MerchantController extends AbstractCrudController<Object> {
+                }
+                """, StandardCharsets.UTF_8);
+
+        // First: load ONLY api-settlement (testing single-project on-demand external clicks on apiclient & apicore!)
+        mockMvc.perform(post("/api/project/load")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("projectPath", settlementRepo.toString()))))
+                .andExpect(status().isOk());
+
+        // Inherited field 'apiClient' (from apicore binary JAR) + wildcard import 'ApiClientConnection' resolve cleanly!
+        mockMvc.perform(get("/api/methods").param("id", "com.acme.settlement.SettlementService#findBySlug(String)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'getConnection')].resolutionKind", hasItem("EXTERNAL")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'getConnection')].targetMethodId",
+                        hasItem("com.corp.apiclient.ApiClient#getConnection(Object)")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'get')].resolutionKind", hasItem("EXTERNAL")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'get')].targetMethodId",
+                        hasItem("com.corp.apiclient.ApiClientConnection#get(Object, Object)")));
+
+        // Clicking apiClient.getConnection("merchant") resolves from compiled binary apiclient-1.2.0.jar via ASM!
+        mockMvc.perform(get("/api/methods").param("id", "com.corp.apiclient.ApiClient#getConnection(Object)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.isReadOnly").value(true))
+                .andExpect(jsonPath("$.externalArtifact").value("apiclient-1.2.0.jar"))
+                .andExpect(jsonPath("$.methodName").value("getConnection"));
+
+        // Clicking connection.get(...) walks super-interface ApiClientConnection -> BaseConnection in binary JAR!
+        mockMvc.perform(get("/api/methods").param("id", "com.corp.apiclient.ApiClientConnection#get(Object, Object)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.isReadOnly").value(true))
+                .andExpect(jsonPath("$.externalArtifact").value("apiclient-1.2.0.jar"))
+                .andExpect(jsonPath("$.methodName").value("get"));
+
+        // Unqualified inherited call 'search(query)' (without 'super.') resolves to apicore binary JAR via ASM!
+        mockMvc.perform(get("/api/methods").param("id", "com.acme.settlement.SettlementService#runSearch(String)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'search')].resolutionKind", hasItem("EXTERNAL")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'search')].targetMethodId",
+                        hasItem("com.corp.apicore.BaseApiService#search(String)")));
+
+        mockMvc.perform(get("/api/methods").param("id", "com.corp.apicore.BaseApiService#search(String)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.isReadOnly").value(true))
+                .andExpect(jsonPath("$.externalArtifact").value("apicore-2.0.0.jar"))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'getConnection')].targetMethodId",
+                        hasItem("com.corp.apiclient.ApiClient#getConnection(String)")));
+
+        // Second: load full mesh (api-settlement + api-merchant) -> binary ASM @GetMapping("/{slug}") links CROSS_SERVICE!
+        mockMvc.perform(post("/api/project/load")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "projectPath", settlementRepo.toString(),
+                                "additionalProjectPaths", List.of(merchantRepo.toString())
+                        ))))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/methods").param("id", "com.acme.merchant.MerchantController#getBySlug(String)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.httpRoute").value("GET /v1/merchants/{slug}"))
+                .andExpect(jsonPath("$.isReadOnly").value(true))
+                .andExpect(jsonPath("$.externalArtifact").value("crud-core-1.0.0.jar"));
+
+        mockMvc.perform(get("/api/methods").param("id", "com.acme.settlement.SettlementService#findBySlug(String)"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'get')].resolutionKind", hasItem("CROSS_SERVICE")))
+                .andExpect(jsonPath("$.outgoingCalls[?(@.methodName == 'get')].targetMethodId",
+                        hasItem("com.acme.merchant.MerchantController#getBySlug(String)")));
+    }
+
+    private static void compileToBinaryJar(
+            Path workDir,
+            Path outputJar,
+            List<Path> extraClasspath,
+            Map<String, String> javaSources
+    ) throws IOException {
+        Path srcDir = workDir.resolve("src");
+        Path classesDir = workDir.resolve("classes");
+        Files.createDirectories(srcDir);
+        Files.createDirectories(classesDir);
+
+        List<String> sourceFiles = new ArrayList<>();
+        for (Map.Entry<String, String> entry : javaSources.entrySet()) {
+            Path file = srcDir.resolve(entry.getKey());
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, entry.getValue(), StandardCharsets.UTF_8);
+            sourceFiles.add(file.toString());
+        }
+
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            throw new IllegalStateException("System JavaCompiler is required for binary JAR test");
+        }
+
+        List<String> args = new ArrayList<>();
+        args.add("-d");
+        args.add(classesDir.toString());
+        String baseCp = System.getProperty("java.class.path", "");
+        StringBuilder cp = new StringBuilder(baseCp);
+        for (Path extra : extraClasspath) {
+            if (!cp.isEmpty()) {
+                cp.append(java.io.File.pathSeparator);
+            }
+            cp.append(extra.toAbsolutePath());
+        }
+        if (!cp.isEmpty()) {
+            args.add("-cp");
+            args.add(cp.toString());
+        }
+        args.addAll(sourceFiles);
+
+        int rc = compiler.run(null, null, null, args.toArray(String[]::new));
+        if (rc != 0) {
+            throw new IllegalStateException("javac failed with exit code " + rc + " for " + outputJar.getFileName());
+        }
+
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(outputJar))) {
+            try (var stream = Files.walk(classesDir)) {
+                for (Path p : stream.filter(Files::isRegularFile).toList()) {
+                    String entryName = classesDir.relativize(p).toString().replace('\\', '/');
+                    zos.putNextEntry(new ZipEntry(entryName));
+                    zos.write(Files.readAllBytes(p));
+                    zos.closeEntry();
+                }
+            }
+        }
     }
 
     private static void createZipWithEntry(Path zipPath, String entryName, String content) throws IOException {
