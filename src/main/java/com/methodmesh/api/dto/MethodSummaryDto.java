@@ -21,7 +21,10 @@ public record MethodSummaryDto(
         List<String> effectBadges,
         String filePath,
         int startLine,
-        int endLine
+        int endLine,
+        boolean isTrivialAccessor,
+        boolean isReadOnly,
+        String externalArtifact
 ) {
     public static MethodSummaryDto from(IndexedMethod method) {
         return new MethodSummaryDto(
@@ -40,7 +43,10 @@ public record MethodSummaryDto(
                 method.effectBadges(),
                 method.filePath(),
                 method.startLine(),
-                method.endLine()
+                method.endLine(),
+                method.isTrivialAccessor(),
+                method.isReadOnly(),
+                method.externalArtifact()
         );
     }
 }

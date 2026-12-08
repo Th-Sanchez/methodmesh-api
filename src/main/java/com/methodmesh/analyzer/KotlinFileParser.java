@@ -463,7 +463,10 @@ public final class KotlinFileParser {
                 funStartIdx + 1,
                 funEndIdx + 1,
                 sourceCode,
-                List.of()
+                List.of(),
+                TrivialAccessorDetector.isTrivialKotlinAccessor(sourceCode),
+                false,
+                null
         );
         if (methods.stream().noneMatch(m -> m.id().equals(methodId))) {
             methods.add(indexed);

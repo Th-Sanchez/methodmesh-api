@@ -43,9 +43,10 @@ public class MethodController {
     public MethodExpandResponse expandMethod(
             @RequestParam("id") String methodId,
             @RequestParam(name = "maxDepth", required = false) Integer maxDepth,
-            @RequestParam(name = "maxNodes", required = false) Integer maxNodes
+            @RequestParam(name = "maxNodes", required = false) Integer maxNodes,
+            @RequestParam(name = "includeTrivialAccessors", defaultValue = "false") boolean includeTrivialAccessors
     ) {
-        return projectStateService.expandMethod(methodId, maxDepth, maxNodes);
+        return projectStateService.expandMethod(methodId, maxDepth, maxNodes, includeTrivialAccessors);
     }
 
     @GetMapping("/paths")

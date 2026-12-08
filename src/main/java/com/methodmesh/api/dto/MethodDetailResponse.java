@@ -31,7 +31,10 @@ public record MethodDetailResponse(
         List<MethodSummaryDto> incomingCallers,
         List<ClassFieldDto> classFields,
         List<TypeSummaryDto> referencedTypes,
-        List<MethodDiagnosticDto> diagnostics
+        List<MethodDiagnosticDto> diagnostics,
+        boolean isTrivialAccessor,
+        boolean isReadOnly,
+        String externalArtifact
 ) {
     public static MethodDetailResponse from(
             IndexedMethod method,
@@ -73,7 +76,10 @@ public record MethodDetailResponse(
                 incomingCallers.stream().map(MethodSummaryDto::from).toList(),
                 classFields.stream().map(ClassFieldDto::from).toList(),
                 referencedTypes.stream().map(TypeSummaryDto::from).toList(),
-                diagnostics != null ? List.copyOf(diagnostics) : List.of()
+                diagnostics != null ? List.copyOf(diagnostics) : List.of(),
+                method.isTrivialAccessor(),
+                method.isReadOnly(),
+                method.externalArtifact()
         );
     }
 }

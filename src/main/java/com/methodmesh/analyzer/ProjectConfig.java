@@ -17,6 +17,8 @@ public record ProjectConfig(
         Set<String> excludeDirs,
         Map<String, String> customHttpAnnotations,
         List<String> customApiClientPrefixes,
+        List<String> dependencyPackages,
+        List<String> connectionFactoryMethods,
         List<String> warnings
 ) {
     private static final ProjectConfig EMPTY = new ProjectConfig(
@@ -24,14 +26,28 @@ public record ProjectConfig(
             Set.of(),
             Map.of(),
             List.of(),
+            List.of(),
+            List.of(),
             List.of()
     );
+
+    public ProjectConfig(
+            List<String> additionalProjectPaths,
+            Set<String> excludeDirs,
+            Map<String, String> customHttpAnnotations,
+            List<String> customApiClientPrefixes,
+            List<String> warnings
+    ) {
+        this(additionalProjectPaths, excludeDirs, customHttpAnnotations, customApiClientPrefixes, List.of(), List.of(), warnings);
+    }
 
     public ProjectConfig {
         additionalProjectPaths = additionalProjectPaths == null ? List.of() : List.copyOf(additionalProjectPaths);
         excludeDirs = excludeDirs == null ? Set.of() : Set.copyOf(excludeDirs);
         customHttpAnnotations = customHttpAnnotations == null ? Map.of() : Map.copyOf(customHttpAnnotations);
         customApiClientPrefixes = customApiClientPrefixes == null ? List.of() : List.copyOf(customApiClientPrefixes);
+        dependencyPackages = dependencyPackages == null ? List.of() : List.copyOf(dependencyPackages);
+        connectionFactoryMethods = connectionFactoryMethods == null ? List.of() : List.copyOf(connectionFactoryMethods);
         warnings = warnings == null ? List.of() : List.copyOf(warnings);
     }
 
@@ -107,6 +123,21 @@ public record ProjectConfig(
         for (String prefix : customApiClientPrefixes) {
             String normalizedPrefix = prefix.toLowerCase(Locale.ROOT);
             if (!normalizedPrefix.isEmpty() && lower.contains(normalizedPrefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean allowsExternalDependencyPackage(String fqn) {
+        if (fqn == null || fqn.isBlank()) {
+            return false;
+        }
+        if (dependencyPackages.isEmpty()) {
+            return true;
+        }
+        for (String pkg : dependencyPackages) {
+            if (fqn.equals(pkg) || fqn.startsWith(pkg + ".")) {
                 return true;
             }
         }

@@ -30,6 +30,8 @@ import com.github.javaparser.ast.expr.NormalAnnotationExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.SingleMemberAnnotationExpr;
 import com.github.javaparser.ast.expr.StringLiteralExpr;
+import com.github.javaparser.ast.expr.SuperExpr;
+import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import com.github.javaparser.resolution.declarations.ResolvedConstructorDeclaration;
 import com.github.javaparser.resolution.declarations.ResolvedMethodDeclaration;
@@ -508,6 +510,24 @@ public class JavaProjectIndexer {
                 effectiveConfig
         );
 
+        // Initialize on-demand dependency resolver (direct + transitive Maven/Gradle JARs)
+        DependencyArtifactResolver dependencyResolver = DependencyArtifactResolver.forProjects(
+                projectPath,
+                additionalProjectPaths,
+                effectiveConfig
+        );
+
+        // Synthesize inherited HTTP endpoints for controllers extending base controllers (in-project or external libs)
+        synthesizeInheritedControllerEndpoints(
+                typeContextsByFqn,
+                typesByFqn,
+                methodsById,
+                methodsByTypeFqn,
+                constantResolver,
+                dependencyResolver,
+                effectiveConfig
+        );
+
         // Build FQN-based type hierarchy graph across all modules (Java + Kotlin)
         TypeHierarchyIndex typeHierarchy = buildTypeHierarchy(typeContextsByFqn, allKotlinTypeMetas, typesByFqn);
 
@@ -628,7 +648,8 @@ public class JavaProjectIndexer {
                 effectiveConfig,
                 additionalPathsFromConfig,
                 Map.copyOf(filesByRelativePath),
-                Map.copyOf(nextResolvedCalls)
+                Map.copyOf(nextResolvedCalls),
+                dependencyResolver
         );
     }
 
@@ -990,6 +1011,7 @@ public class JavaProjectIndexer {
         boolean isEntryPoint = entryPointKind != EntryPointKind.NONE;
         List<String> effectBadges = extractEffectBadges(typeContext.typeDecl(), methodDecl, projectConfig);
 
+        boolean isTrivialAccessor = TrivialAccessorDetector.isTrivialJavaAccessor(methodDecl);
         SourceCodeExtractor.ExtractedCode extracted = SourceCodeExtractor.extract(methodDecl, fileLines);
         parsedCallables.add(new ParsedCallable(methodId, typeContext, methodDecl, extracted));
 
@@ -1014,7 +1036,10 @@ public class JavaProjectIndexer {
                 extracted.startLine(),
                 extracted.endLine(),
                 extracted.sourceCode(),
-                List.of()
+                List.of(),
+                isTrivialAccessor,
+                false,
+                null
         );
     }
 
@@ -1266,6 +1291,19 @@ public class JavaProjectIndexer {
                         methodsByTypeFqn,
                         typeHierarchy,
                         abstractMethodIds
+                );
+            }
+
+            Optional<String> externalTargetId = tryInferExternalCallTargetId(callExpr, parsed);
+            if (externalTargetId.isPresent()) {
+                return new RawCall(
+                        loc,
+                        methodName,
+                        expression,
+                        externalTargetId.get(),
+                        List.of(),
+                        ResolutionKind.EXTERNAL,
+                        false
                 );
             }
 
@@ -2397,6 +2435,264 @@ public class JavaProjectIndexer {
         return rel.isEmpty() ? "." : rel;
     }
 
+    private Optional<String> tryInferExternalCallTargetId(MethodCallExpr callExpr, ParsedCallable parsed) {
+        String methodName = callExpr.getNameAsString();
+        CompilationUnit cu = parsed.typeContext().compilationUnit();
+        String packageName = cu.getPackageDeclaration().map(pd -> pd.getNameAsString()).orElse("");
+        int argCount = callExpr.getArguments().size();
+        String placeholderSig = buildPlaceholderSignature(methodName, argCount);
+
+        // 1. super.method(...) -> resolve superclass FQN from imports/package
+        if (callExpr.getScope().isPresent() && callExpr.getScope().get() instanceof SuperExpr) {
+            TypeDeclaration<?> td = parsed.typeContext().typeDecl();
+            if (td instanceof ClassOrInterfaceDeclaration cid && !cid.getExtendedTypes().isEmpty()) {
+                String superName = cid.getExtendedTypes().get(0).getNameWithScope();
+                String superFqn = resolveExternalTypeFqnFromCu(superName, cu, packageName);
+                if (superFqn != null && !DependencyArtifactResolver.isJdkOrStdlibFqn(superFqn)) {
+                    return Optional.of(superFqn + "#" + placeholderSig);
+                }
+            }
+        }
+
+        // 2. scopeVar.method(...) where scopeVar is a field/parameter/local variable typed by an external imported class
+        if (callExpr.getScope().isPresent() && callExpr.getScope().get() instanceof NameExpr scopeVar) {
+            String varName = scopeVar.getNameAsString();
+            Optional<String> rawTypeName = findDeclaredVarTypeName(varName, parsed.typeContext().typeDecl(), parsed.callable());
+            if (rawTypeName.isPresent()) {
+                String externalFqn = resolveExternalTypeFqnFromCu(rawTypeName.get(), cu, packageName);
+                if (externalFqn != null && !DependencyArtifactResolver.isJdkOrStdlibFqn(externalFqn)) {
+                    return Optional.of(externalFqn + "#" + placeholderSig);
+                }
+            }
+        }
+
+        return Optional.empty();
+    }
+
+    private Optional<String> findDeclaredVarTypeName(
+            String varName,
+            TypeDeclaration<?> typeDecl,
+            CallableDeclaration<?> callable
+    ) {
+        for (Parameter p : callable.getParameters()) {
+            if (p.getNameAsString().equals(varName)) {
+                return Optional.of(SignatureUtils.normalizeTypeName(p.getType().asString()));
+            }
+        }
+        for (var member : typeDecl.getMembers()) {
+            if (member instanceof FieldDeclaration fd) {
+                for (VariableDeclarator vd : fd.getVariables()) {
+                    if (vd.getNameAsString().equals(varName)) {
+                        return Optional.of(SignatureUtils.normalizeTypeName(vd.getType().asString()));
+                    }
+                }
+            }
+        }
+        Optional<? extends Node> bodyOpt = getCallableBody(callable);
+        if (bodyOpt.isPresent()) {
+            for (VariableDeclarator vd : bodyOpt.get().findAll(VariableDeclarator.class)) {
+                if (vd.getNameAsString().equals(varName)) {
+                    String t = SignatureUtils.normalizeTypeName(vd.getType().asString());
+                    if (!"var".equals(t)) {
+                        return Optional.of(t);
+                    }
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static String buildPlaceholderSignature(String methodName, int argCount) {
+        if (argCount <= 0) {
+            return methodName + "()";
+        }
+        List<String> args = new ArrayList<>(argCount);
+        for (int i = 0; i < argCount; i++) {
+            args.add("Object");
+        }
+        return methodName + "(" + String.join(", ", args) + ")";
+    }
+
+    private static String resolveExternalTypeFqnFromCu(String rawTypeName, CompilationUnit cu, String packageName) {
+        if (rawTypeName == null || rawTypeName.isBlank()) {
+            return null;
+        }
+        String clean = rawTypeName.contains("<")
+                ? rawTypeName.substring(0, rawTypeName.indexOf('<')).trim()
+                : rawTypeName.trim();
+        clean = clean.replace("[]", "").trim();
+        if (clean.contains(".")) {
+            return clean;
+        }
+        for (var imp : cu.getImports()) {
+            if (!imp.isStatic() && !imp.isAsterisk()) {
+                String impName = imp.getNameAsString();
+                if (impName.endsWith("." + clean)) {
+                    return impName;
+                }
+            }
+        }
+        return packageName.isEmpty() ? clean : packageName + "." + clean;
+    }
+
+    private void synthesizeInheritedControllerEndpoints(
+            Map<String, FallbackCallResolver.TypeContext> typeContextsByFqn,
+            Map<String, IndexedType> typesByFqn,
+            Map<String, IndexedMethod> methodsById,
+            Map<String, List<IndexedMethod>> methodsByTypeFqn,
+            ConstantStringResolver constantResolver,
+            DependencyArtifactResolver dependencyResolver,
+            ProjectConfig projectConfig
+    ) {
+        for (FallbackCallResolver.TypeContext ctx : typeContextsByFqn.values()) {
+            IndexedType type = typesByFqn.get(ctx.fqn());
+            if (type == null || type.superClass() == null || type.superClass().isBlank()) {
+                continue;
+            }
+            boolean isController = type.annotations().stream()
+                    .anyMatch(a -> CONTROLLER_ANNOTATIONS.contains(a)
+                            || (projectConfig != null && projectConfig.isCustomControllerAnnotation(a)));
+            if (!isController) {
+                continue;
+            }
+
+            String classBasePath = ctx.typeDecl().getAnnotations().stream()
+                    .filter(a -> {
+                        String n = a.getName().getIdentifier();
+                        return "RequestMapping".equals(n) || "HttpExchange".equals(n) || "Path".equals(n);
+                    })
+                    .findFirst()
+                    .map(a -> extractMappingPath(a, constantResolver, ctx.compilationUnit(), ctx.fqn()))
+                    .orElse("");
+
+            List<IndexedMethod> existingMethods = methodsByTypeFqn.getOrDefault(type.fqn(), List.of());
+            Set<String> declaredSignatures = new HashSet<>();
+            Set<String> declaredMethodNames = new HashSet<>();
+            for (IndexedMethod m : existingMethods) {
+                declaredSignatures.add(m.signature());
+                declaredMethodNames.add(m.methodName());
+            }
+
+            String packageName = ctx.compilationUnit().getPackageDeclaration()
+                    .map(pd -> pd.getNameAsString())
+                    .orElse("");
+            String cursorSuperFqn = resolveExternalTypeFqnFromCu(type.superClass(), ctx.compilationUnit(), packageName);
+            Set<String> visitedSupers = new HashSet<>();
+
+            while (cursorSuperFqn != null && !cursorSuperFqn.isBlank() && visitedSupers.add(cursorSuperFqn)) {
+                // Case 1: Superclass is inside the project itself
+                if (typesByFqn.containsKey(cursorSuperFqn)) {
+                    IndexedType superType = typesByFqn.get(cursorSuperFqn);
+                    List<IndexedMethod> superMethods = methodsByTypeFqn.getOrDefault(cursorSuperFqn, List.of());
+                    for (IndexedMethod sm : superMethods) {
+                        if (sm.httpRoute() == null || declaredSignatures.contains(sm.signature())) {
+                            continue;
+                        }
+                        String[] parts = sm.httpRoute().split(" ", 2);
+                        String verb = parts[0];
+                        String subPath = parts.length > 1 ? parts[1] : "";
+                        String combinedRoute = verb + " " + joinHttpPaths(classBasePath, subPath);
+                        String synthId = type.fqn() + "#" + sm.signature();
+                        if (methodsById.containsKey(synthId)) {
+                            continue;
+                        }
+                        List<String> badges = new ArrayList<>(sm.effectBadges());
+                        badges.add("Inherited:" + superType.simpleName());
+                        IndexedMethod inherited = new IndexedMethod(
+                                synthId,
+                                type.fqn(),
+                                type.simpleName(),
+                                type.packageName(),
+                                sm.methodName(),
+                                sm.signature(),
+                                sm.parameterTypes(),
+                                sm.returnType(),
+                                false,
+                                true,
+                                EntryPointKind.HTTP,
+                                combinedRoute,
+                                type.kind(),
+                                type.annotations(),
+                                sm.annotations(),
+                                badges,
+                                sm.filePath(),
+                                sm.startLine(),
+                                sm.endLine(),
+                                sm.sourceCode(),
+                                sm.outgoingCalls(),
+                                false,
+                                false,
+                                null
+                        );
+                        methodsById.put(synthId, inherited);
+                        methodsByTypeFqn.computeIfAbsent(type.fqn(), k -> new ArrayList<>()).add(inherited);
+                        declaredSignatures.add(sm.signature());
+                    }
+                    FallbackCallResolver.TypeContext superCtx = typeContextsByFqn.get(cursorSuperFqn);
+                    String superPkg = superCtx != null
+                            ? superCtx.compilationUnit().getPackageDeclaration().map(pd -> pd.getNameAsString()).orElse("")
+                            : superType.packageName();
+                    cursorSuperFqn = superType.superClass() != null && superCtx != null
+                            ? resolveExternalTypeFqnFromCu(superType.superClass(), superCtx.compilationUnit(), superPkg)
+                            : null;
+                    continue;
+                }
+
+                // Case 2: Superclass lives in an external dependency JAR (direct or transitive)
+                Optional<DependencyArtifactResolver.ExternalTypeMetadata> extOpt =
+                        dependencyResolver.resolveExternalType(cursorSuperFqn);
+                if (extOpt.isEmpty()) {
+                    break;
+                }
+                DependencyArtifactResolver.ExternalTypeMetadata extMeta = extOpt.get();
+                for (DependencyArtifactResolver.ExternalMethodMetadata em : extMeta.methods()) {
+                    if (em.httpVerb() == null || declaredSignatures.contains(em.signature())
+                            || declaredMethodNames.contains(em.methodName())) {
+                        continue;
+                    }
+                    String combinedRoute = em.httpVerb() + " " + joinHttpPaths(classBasePath, em.httpPath());
+                    String synthId = type.fqn() + "#" + em.signature();
+                    if (methodsById.containsKey(synthId)) {
+                        continue;
+                    }
+                    List<String> badges = new ArrayList<>();
+                    badges.add("Inherited:" + extMeta.className());
+                    badges.add("LIB:" + extMeta.artifactName());
+                    IndexedMethod inherited = new IndexedMethod(
+                            synthId,
+                            type.fqn(),
+                            type.simpleName(),
+                            type.packageName(),
+                            em.methodName(),
+                            em.signature(),
+                            em.parameterTypes(),
+                            em.returnType(),
+                            false,
+                            true,
+                            EntryPointKind.HTTP,
+                            combinedRoute,
+                            type.kind(),
+                            type.annotations(),
+                            em.annotations(),
+                            badges,
+                            extMeta.artifactName() + "!/" + extMeta.fqn().replace('.', '/') + (extMeta.fromSourcesJar() ? ".java" : ".class"),
+                            em.startLine(),
+                            em.endLine(),
+                            em.sourceCode(),
+                            em.outgoingCalls(),
+                            false,
+                            true,
+                            extMeta.artifactName()
+                    );
+                    methodsById.put(synthId, inherited);
+                    methodsByTypeFqn.computeIfAbsent(type.fqn(), k -> new ArrayList<>()).add(inherited);
+                    declaredSignatures.add(em.signature());
+                }
+                cursorSuperFqn = extMeta.superClassFqn();
+            }
+        }
+    }
+
     public record IndexedProjectSession(
             ProjectIndex index,
             Path projectPath,
@@ -2406,8 +2702,33 @@ public class JavaProjectIndexer {
             ProjectConfig projectConfig,
             boolean additionalPathsFromConfig,
             Map<String, ParsedFileEntry> filesByRelativePath,
-            Map<String, List<OutgoingCall>> resolvedCallsByMethodId
+            Map<String, List<OutgoingCall>> resolvedCallsByMethodId,
+            DependencyArtifactResolver dependencyResolver
     ) {
+        public IndexedProjectSession(
+                ProjectIndex index,
+                Path projectPath,
+                List<Path> sourceRoots,
+                List<Path> additionalProjectPaths,
+                boolean includeTests,
+                ProjectConfig projectConfig,
+                boolean additionalPathsFromConfig,
+                Map<String, ParsedFileEntry> filesByRelativePath,
+                Map<String, List<OutgoingCall>> resolvedCallsByMethodId
+        ) {
+            this(
+                    index,
+                    projectPath,
+                    sourceRoots,
+                    additionalProjectPaths,
+                    includeTests,
+                    projectConfig,
+                    additionalPathsFromConfig,
+                    filesByRelativePath,
+                    resolvedCallsByMethodId,
+                    DependencyArtifactResolver.empty()
+            );
+        }
     }
 
     public record IncrementalUpdateResult(

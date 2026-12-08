@@ -71,12 +71,16 @@ public final class ProjectConfigLoader {
             }
             Map<String, String> customHttpAnnotations = readCustomHttpAnnotations(root.get("customHttpAnnotations"));
             List<String> customApiClientPrefixes = readStringList(root.get("customApiClientPrefixes"));
+            List<String> dependencyPackages = readStringList(root.get("dependencyPackages"));
+            List<String> connectionFactoryMethods = readStringList(root.get("connectionFactoryMethods"));
 
             return new ProjectConfig(
                     additionalPaths,
                     excludeDirs,
                     customHttpAnnotations,
                     customApiClientPrefixes,
+                    dependencyPackages,
+                    connectionFactoryMethods,
                     List.of()
             );
         } catch (Exception e) {

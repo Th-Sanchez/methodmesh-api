@@ -32,12 +32,12 @@ public final class CrossServiceLinker {
     private static final Pattern QUOTED_STRING_PATTERN = Pattern.compile("\"([^\"]+)\"");
     private static final Pattern PATH_VAR_PATTERN = Pattern.compile("\\{[^}]+}");
     private static final Pattern URL_SCHEME_HOST_PATTERN = Pattern.compile("^https?://[^/]+", Pattern.CASE_INSENSITIVE);
-    private static final Pattern CONNECTION_ASSIGN_PATTERN = Pattern.compile(
-            "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*[^;\\n]*?\\.getConnection\\s*\\(\\s*([^,)]+?)\\s*(?:,|\\))"
-    );
     private static final Pattern FIRST_ARG_PATTERN = Pattern.compile("\\(\\s*([^,)]+?)\\s*(?:,|\\))");
     private static final Pattern RECEIVER_CALL_PATTERN = Pattern.compile("^([A-Za-z_][A-Za-z0-9_]*)\\.([A-Za-z_][A-Za-z0-9_]*)\\s*\\(");
     private static final Set<String> BROKER_SEND_METHODS = Set.of("send", "sendDefault", "convertAndSend");
+    private static final Set<String> DEFAULT_CONNECTION_FACTORY_METHODS = Set.of(
+            "getconnection", "client", "forservice", "target", "connect", "endpoint"
+    );
 
     private CrossServiceLinker() {
     }
@@ -122,8 +122,9 @@ public final class CrossServiceLinker {
                 continue;
             }
 
-            Map<String, String> connectionKeyByVar = extractConnectionVars(method, props, constantResolver);
-            Map<String, Set<String>> verbsByConnectionVar = collectVerbsByConnectionVar(method.outgoingCalls(), connectionKeyByVar);
+            Set<String> factoryMethods = resolveFactoryMethods(config);
+            Map<String, String> connectionKeyByVar = extractConnectionVars(method, props, constantResolver, factoryMethods);
+            Map<String, List<ConnectionUsage>> usagesByConnectionVar = collectUsagesByConnectionVar(method.outgoingCalls(), connectionKeyByVar);
 
             boolean changed = false;
             List<OutgoingCall> nextCalls = new ArrayList<>(method.outgoingCalls().size());
@@ -139,7 +140,8 @@ public final class CrossServiceLinker {
                         props,
                         constantResolver,
                         connectionKeyByVar,
-                        verbsByConnectionVar,
+                        usagesByConnectionVar,
+                        factoryMethods,
                         config
                 );
                 if (linked != call) {
@@ -197,7 +199,8 @@ public final class CrossServiceLinker {
             ProjectPropertiesLoader.ProjectProperties props,
             ConstantStringResolver constantResolver,
             Map<String, String> connectionKeyByVar,
-            Map<String, Set<String>> verbsByConnectionVar,
+            Map<String, List<ConnectionUsage>> usagesByConnectionVar,
+            Set<String> factoryMethods,
             ProjectConfig config
     ) {
         // Case A: Call to a @FeignClient, @HttpExchange, or custom HTTP client interface method
@@ -249,21 +252,23 @@ public final class CrossServiceLinker {
             }
         }
 
-        // Case C: Custom property-backed ApiClient patterns (e.g. apiClient.getConnection("transaction.financial_cycle")
-        //         + connection.getAll(...), or apiClient.post("transaction.cycle"))
+        // Case C: Generic property-backed HTTP client patterns (configurable via .methodmesh/config.json
+        //         or standard connection factory + HTTP verb calls)
         if (!call.isProjectCode() && !props.isEmpty()) {
-            // C1. Call invoked on a tracked connection variable: connection.getAll(...), connection.post(...), etc.
+            // C1. Call invoked on a tracked connection variable: connection.get(id, ...), connection.getAll(...), connection.post(...), etc.
             if (!connectionKeyByVar.isEmpty()) {
                 Matcher recvMatcher = RECEIVER_CALL_PATTERN.matcher(expr.trim());
                 if (recvMatcher.find()) {
                     String receiverVar = recvMatcher.group(1);
                     String connKey = connectionKeyByVar.get(receiverVar);
                     if (connKey != null) {
-                        String verb = inferHttpVerbFromMethodName(methodLower);
+                        String verb = inferHttpVerbFromMethodName(methodLower, factoryMethods);
                         if (verb != null) {
+                            boolean singleResource = looksLikeSingleResourceCall(methodLower, expr);
                             List<IndexedMethod> matched = findControllersForPropertyKey(
                                     connKey,
                                     verb,
+                                    singleResource,
                                     sourceMethod.declaringTypeFqn(),
                                     props,
                                     config.customApiClientPrefixes(),
@@ -278,15 +283,16 @@ public final class CrossServiceLinker {
                 }
             }
 
-            // C2. apiClient.getConnection("transaction.financial_cycle") or apiClient.getConnection("transaction")
-            if ("getconnection".equals(methodLower)) {
+            // C2. Connection factory call: client.getConnection("merchant"), client.forService("billing"), etc.
+            if (factoryMethods.contains(methodLower)) {
                 Optional<String> connKeyOpt = extractFirstArgumentValue(expr, sourceMethod.declaringTypeFqn(), props, constantResolver);
                 if (connKeyOpt.isPresent()) {
                     String connKey = connKeyOpt.get();
-                    String preferredVerb = resolvePreferredVerbForConnectionKey(connKey, connectionKeyByVar, verbsByConnectionVar);
+                    ConnectionUsage preferred = resolvePreferredUsageForConnectionKey(connKey, connectionKeyByVar, usagesByConnectionVar);
                     List<IndexedMethod> matched = findControllersForPropertyKey(
                             connKey,
-                            preferredVerb,
+                            preferred != null ? preferred.verb() : null,
+                            preferred != null && preferred.singleResource(),
                             sourceMethod.declaringTypeFqn(),
                             props,
                             config.customApiClientPrefixes(),
@@ -299,13 +305,15 @@ public final class CrossServiceLinker {
                 }
             }
 
-            // C3. Direct key-based HTTP client call: apiClient.post("transaction.cycle"), apiClient.getConnection("...").getAll(...)
-            String directVerb = inferHttpVerbFromMethodName(methodLower);
+            // C3. Direct key-based HTTP client call: httpClient.post("transaction.cycle"), etc.
+            String directVerb = inferHttpVerbFromMethodName(methodLower, factoryMethods);
             if (directVerb != null) {
+                boolean singleResource = looksLikeSingleResourceCall(methodLower, expr);
                 for (String keyCandidate : extractCandidateStrings(expr, sourceMethod.declaringTypeFqn(), props, constantResolver)) {
                     List<IndexedMethod> matched = findControllersForPropertyKey(
                             keyCandidate,
                             directVerb,
+                            singleResource,
                             sourceMethod.declaringTypeFqn(),
                             props,
                             config.customApiClientPrefixes(),
@@ -343,9 +351,23 @@ public final class CrossServiceLinker {
         return call;
     }
 
+    private static Set<String> resolveFactoryMethods(ProjectConfig config) {
+        if (config == null || config.connectionFactoryMethods().isEmpty()) {
+            return DEFAULT_CONNECTION_FACTORY_METHODS;
+        }
+        Set<String> all = new LinkedHashSet<>(DEFAULT_CONNECTION_FACTORY_METHODS);
+        for (String m : config.connectionFactoryMethods()) {
+            if (m != null && !m.isBlank()) {
+                all.add(m.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        return all;
+    }
+
     private static List<IndexedMethod> findControllersForPropertyKey(
             String connectionKey,
             String preferredVerb,
+            boolean prefersSingleResourcePath,
             String excludeTypeFqn,
             ProjectPropertiesLoader.ProjectProperties props,
             List<String> customApiClientPrefixes,
@@ -353,10 +375,48 @@ public final class CrossServiceLinker {
             Map<String, List<IndexedMethod>> controllersByPathOnly
     ) {
         List<String> candidatePaths = props.resolveApiClientPaths(connectionKey, customApiClientPrefixes);
+        if (candidatePaths.isEmpty()) {
+            return List.of();
+        }
+
+        // Order route candidates so single-resource calls (e.g. get(slug, Merchant.class)) check
+        // "<path>/*" (matching /{id} or /{slug}) BEFORE "<path>", while collection calls (getAll/list)
+        // check "<path>" BEFORE "<path>/*".
+        List<String> orderedPaths = new ArrayList<>(candidatePaths.size() * 2);
         for (String path : candidatePaths) {
-            String route = preferredVerb != null ? preferredVerb + " " + path : path;
+            String withWildcard = path.endsWith("/*") ? path : path + "/*";
+            if (prefersSingleResourcePath) {
+                orderedPaths.add(withWildcard);
+                orderedPaths.add(path);
+            } else {
+                orderedPaths.add(path);
+                orderedPaths.add(withWildcard);
+            }
+        }
+
+        // Pass 1: Strict HTTP verb + path match first so GET /v1/merchants/* beats POST /v1/merchants
+        if (preferredVerb != null && !"ANY".equals(preferredVerb) && !"REQUEST".equals(preferredVerb)) {
+            for (String path : orderedPaths) {
+                NormalizedRoute norm = normalizeHttpRoute(preferredVerb + " " + path);
+                if (norm == null) {
+                    continue;
+                }
+                List<IndexedMethod> exact = controllersByExactRoute.get(norm.exactKey());
+                if (exact != null && !exact.isEmpty()) {
+                    List<IndexedMethod> filtered = exact.stream()
+                            .filter(c -> !c.declaringTypeFqn().equals(excludeTypeFqn))
+                            .toList();
+                    if (!filtered.isEmpty()) {
+                        return filtered;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Path-only fallback
+        for (String path : orderedPaths) {
             List<IndexedMethod> matched = findMatchingControllers(
-                    route,
+                    path,
                     excludeTypeFqn,
                     controllersByExactRoute,
                     controllersByPathOnly
@@ -368,17 +428,56 @@ public final class CrossServiceLinker {
         return List.of();
     }
 
+    private static boolean looksLikeSingleResourceCall(String methodLower, String expr) {
+        if (methodLower == null) {
+            return false;
+        }
+        if (methodLower.equals("getall") || methodLower.equals("findall") || methodLower.equals("list")
+                || methodLower.equals("search") || methodLower.equals("post") || methodLower.equals("create")) {
+            return false;
+        }
+        if (methodLower.equals("getbyid") || methodLower.equals("getone") || methodLower.startsWith("findby")
+                || methodLower.equals("delete") || methodLower.equals("remove")
+                || methodLower.equals("put") || methodLower.equals("patch")) {
+            return true;
+        }
+        if (methodLower.equals("get") || methodLower.equals("fetch") || methodLower.equals("getobject")) {
+            Matcher m = FIRST_ARG_PATTERN.matcher(expr != null ? expr : "");
+            if (m.find()) {
+                String firstArg = m.group(1).trim().toLowerCase(Locale.ROOT);
+                if (!firstArg.isEmpty()
+                        && !firstArg.endsWith(".class")
+                        && !firstArg.contains("param")
+                        && !firstArg.contains("filter")
+                        && !firstArg.contains("query")
+                        && !firstArg.contains("page")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static Map<String, String> extractConnectionVars(
             IndexedMethod method,
             ProjectPropertiesLoader.ProjectProperties props,
-            ConstantStringResolver constantResolver
+            ConstantStringResolver constantResolver,
+            Set<String> factoryMethods
     ) {
         String source = method.sourceCode();
-        if (source == null || !source.contains("getConnection")) {
+        if (source == null || source.isBlank() || factoryMethods.isEmpty()) {
             return Map.of();
         }
+        String alternation = factoryMethods.stream()
+                .map(Pattern::quote)
+                .reduce((a, b) -> a + "|" + b)
+                .orElse("getConnection");
+        Pattern assignPattern = Pattern.compile(
+                "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*[^;\\n]*?\\.(?:" + alternation + ")\\s*\\(\\s*([^,)]+?)\\s*(?:,|\\))",
+                Pattern.CASE_INSENSITIVE
+        );
         Map<String, String> result = new LinkedHashMap<>();
-        Matcher m = CONNECTION_ASSIGN_PATTERN.matcher(source);
+        Matcher m = assignPattern.matcher(source);
         while (m.find()) {
             String varName = m.group(1).trim();
             String rawArg = m.group(2).trim();
@@ -388,42 +487,56 @@ public final class CrossServiceLinker {
         return result;
     }
 
-    private static Map<String, Set<String>> collectVerbsByConnectionVar(
+    private static Map<String, List<ConnectionUsage>> collectUsagesByConnectionVar(
             List<OutgoingCall> calls,
             Map<String, String> connectionKeyByVar
     ) {
         if (connectionKeyByVar.isEmpty()) {
             return Map.of();
         }
-        Map<String, Set<String>> verbsByVar = new LinkedHashMap<>();
+        Map<String, List<ConnectionUsage>> usagesByVar = new LinkedHashMap<>();
         for (OutgoingCall call : calls) {
             String expr = call.expression() != null ? call.expression().trim() : "";
             Matcher recvMatcher = RECEIVER_CALL_PATTERN.matcher(expr);
             if (recvMatcher.find()) {
                 String varName = recvMatcher.group(1);
                 if (connectionKeyByVar.containsKey(varName)) {
-                    String verb = inferHttpVerbFromMethodName(call.methodName().toLowerCase(Locale.ROOT));
+                    String methodLower = call.methodName().toLowerCase(Locale.ROOT);
+                    String verb = inferHttpVerbFromMethodName(methodLower, DEFAULT_CONNECTION_FACTORY_METHODS);
                     if (verb != null) {
-                        verbsByVar.computeIfAbsent(varName, k -> new LinkedHashSet<>()).add(verb);
+                        boolean singleResource = looksLikeSingleResourceCall(methodLower, expr);
+                        usagesByVar.computeIfAbsent(varName, k -> new ArrayList<>())
+                                .add(new ConnectionUsage(verb, singleResource));
                     }
                 }
             }
         }
-        return verbsByVar;
+        return usagesByVar;
     }
 
-    private static String resolvePreferredVerbForConnectionKey(
+    private static ConnectionUsage resolvePreferredUsageForConnectionKey(
             String connKey,
             Map<String, String> connectionKeyByVar,
-            Map<String, Set<String>> verbsByConnectionVar
+            Map<String, List<ConnectionUsage>> usagesByConnectionVar
     ) {
-        Set<String> verbs = new LinkedHashSet<>();
+        List<ConnectionUsage> collected = new ArrayList<>();
         for (Map.Entry<String, String> entry : connectionKeyByVar.entrySet()) {
             if (connKey.equals(entry.getValue())) {
-                verbs.addAll(verbsByConnectionVar.getOrDefault(entry.getKey(), Set.of()));
+                collected.addAll(usagesByConnectionVar.getOrDefault(entry.getKey(), List.of()));
             }
         }
-        return verbs.size() == 1 ? verbs.iterator().next() : null;
+        if (collected.isEmpty()) {
+            return null;
+        }
+        Set<String> distinctVerbs = new LinkedHashSet<>();
+        boolean anySingle = false;
+        for (ConnectionUsage u : collected) {
+            distinctVerbs.add(u.verb());
+            if (u.singleResource()) {
+                anySingle = true;
+            }
+        }
+        return distinctVerbs.size() == 1 ? new ConnectionUsage(distinctVerbs.iterator().next(), anySingle) : null;
     }
 
     private static OutgoingCall toCrossServiceCall(OutgoingCall original, List<IndexedMethod> targets) {
@@ -553,8 +666,8 @@ public final class CrossServiceLinker {
         return null;
     }
 
-    private static String inferHttpVerbFromMethodName(String methodLower) {
-        if (methodLower == null || methodLower.isBlank() || "getconnection".equals(methodLower)) {
+    private static String inferHttpVerbFromMethodName(String methodLower, Set<String> factoryMethods) {
+        if (methodLower == null || methodLower.isBlank() || factoryMethods.contains(methodLower)) {
             return null;
         }
         if (methodLower.equals("get") || methodLower.equals("getall") || methodLower.equals("getone")
@@ -690,5 +803,8 @@ public final class CrossServiceLinker {
         String exactKey() {
             return verb + " " + path;
         }
+    }
+
+    private record ConnectionUsage(String verb, boolean singleResource) {
     }
 }

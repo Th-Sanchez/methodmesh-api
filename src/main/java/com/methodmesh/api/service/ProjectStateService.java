@@ -417,10 +417,20 @@ public class ProjectStateService {
             throw new IllegalArgumentException("Method id must not be blank");
         }
         LoadedProjectState state = requireState();
-        IndexedMethod method = state.index().findMethodById(methodId)
-                .orElseThrow(() -> new MethodNotFoundException(methodId));
+        Optional<IndexedMethod> local = state.index().findMethodById(methodId);
+        if (local.isPresent()) {
+            return buildMethodDetailResponse(local.get(), state);
+        }
 
-        return buildMethodDetailResponse(method, state);
+        // On-demand read-only resolution from local Maven/Gradle dependency JARs (direct + transitive)
+        if (state.session().dependencyResolver() != null) {
+            Optional<IndexedMethod> external = state.session().dependencyResolver().resolveExternalMethod(methodId);
+            if (external.isPresent()) {
+                return MethodDetailResponse.from(external.get(), List.of(), List.of(), List.of(), List.of());
+            }
+        }
+
+        throw new MethodNotFoundException(methodId);
     }
 
     public MethodDetailResponse locateMethod(String rawFilePath, int line) {
@@ -467,6 +477,15 @@ public class ProjectStateService {
     }
 
     public MethodExpandResponse expandMethod(String methodId, Integer requestedDepth, Integer requestedMaxNodes) {
+        return expandMethod(methodId, requestedDepth, requestedMaxNodes, false);
+    }
+
+    public MethodExpandResponse expandMethod(
+            String methodId,
+            Integer requestedDepth,
+            Integer requestedMaxNodes,
+            boolean includeTrivialAccessors
+    ) {
         if (methodId == null || methodId.isBlank()) {
             throw new IllegalArgumentException("Method id must not be blank");
         }
@@ -507,6 +526,9 @@ public class ProjectStateService {
                     String targetId = target.methodId();
                     IndexedMethod targetMethod = index.findMethodById(targetId).orElse(null);
                     if (targetMethod == null) {
+                        continue;
+                    }
+                    if (!includeTrivialAccessors && targetMethod.isTrivialAccessor()) {
                         continue;
                     }
 
